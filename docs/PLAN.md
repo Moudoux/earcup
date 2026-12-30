@@ -99,9 +99,9 @@ marked yes have been sent to an XM5 and stuck. Sources: mos9527 (`HeadphonesV2.c
 | Pause when removed | `f8 01 V` | both | yes |
 | Touch panel | `d8 dN 00 V`, N found by name | mos9527; the layout in both | yes, but it changes the voice assistant too |
 | Voice assistant, the phone's own only | `f8 04 30` | mos9527 | yes |
-| Asking before a change, for the touch panel and voice assistant | `94 00 00` | mos9527 | yes |
-| Yes to a question, `0a` and `0c` only | `98 00 M 01` | mos9527 | yes, `0a`; `0c` wasn't asked |
-| Multipoint | `d8 dN 00 V`, N found by name | mos9527; the layout in both | |
+| Asking before a change, for the touch panel, voice assistant and multipoint | `94 00 00` | mos9527 | yes |
+| Yes to a question: `0a` and `0c` for the touch panel, `07` for multipoint | `98 00 M 01` | mos9527 | yes, `0a` and `07`; `0c` wasn't asked |
+| Multipoint | `d8 dN 00 V`, N found by name | mos9527; the layout in both | yes |
 | Voice guidance (table 2) | `48 01 V` | both | yes |
 | Connection priority | `e8 00 V`, V 0 or 1 | mos9527 | yes |
 | Auto power off, `10` and `11` only | `28 05 V 00` | both; for times they disagree on the last value | yes |
@@ -189,9 +189,10 @@ is looked for. Sent on its own, the XM5 refuses to switch it off: it acknowledge
   switched off, because that drops all its connections (source: mos9527, pull request 64).
 
 Measured on the XM5: after `94 00 00` (an ACK, no announcement), `d8 d1 00 01` gets the question `99 00 0a 01` instead of
-the old value, and without an answer the touch panel stays on. earcup sends `94 00 00` only right before it switches the
-touch panel. It says yes to `0a` when it was asked to switch it off, and to `0c` when on: typing the command is the
-agreement. Any other question gets no answer and is an error.
+the old value, and without an answer the touch panel stays on. earcup sends `94 00 00` only right before it changes the
+touch panel, the voice assistant or multipoint. For the touch panel it says yes to `0a` when it was asked to switch it
+off, and to `0c` when on, and for multipoint to `07`: typing the command is the agreement. Any other question gets no
+answer and is an error.
 Measured: after `98 00 0a 01` it announces `d9 d1 00 01` and the touch panel is off. Switching it on makes no question,
 only `d9 d1 00 00`. Whether `94 00 00` lasts longer than the connection isn't known.
 
@@ -236,12 +237,26 @@ The language stays the same and so do all other settings; earcup compares the la
 message with the language at the end, but doesn't send it, and neither does Gadgetbridge. An announcement with the language
 after it, which mos9527 describes too, is recognised as well. Tried without `94 00 00` only, which it doesn't need.
 
+**Multipoint** (measured on the XM5, off and back on), `d8 dN 00 V`, **0 = on**, the number found by the name
+`MULTIPOINT_SETTING` (`d2` on the XM5): `earcup set multipoint on|off`. earcup sends `94 00 00` first. The XM5 then asks
+`99 00 07 01` both ways: it will drop all its connections. Without an answer (tried for off) it stays as it was, and so
+does the connection. After `98 00 07 01` it announces `d9 d2 00 V`, hangs up within a second, and comes back by itself.
+
+- **Only `07` gets a yes** (agreed 2026-12-30), and only for multipoint. `06`, the same with LDAC being disabled, gets no
+  answer and is an error. Each `Change` carries the question it agrees to, so a yes can't go to another setting.
+- **Reading it back.** After the yes a lost connection is no error. earcup waits up to 60 s for the same address to be
+  connected, opens a new connection and reads until the setting has the new value. It only connects when the kernel lists
+  the headset: BlueZ 5.88 reconnects by itself after a timeout or a suspend, but not when the headset hangs up (source:
+  `disconnect_cb` in `plugins/policy.c`), so it is the headset that comes back.
+- **It was quick:** read back over the new connection 4 s after the yes for off, and 3 s for on. LDAC came back both times,
+  and no other setting changed. With a second device connected it hasn't been tried.
+
 ## 5. Steps
 
 1. **Reading and backups** (0.1). Done, except trying it on an XM6.
 2. **Changing settings**, as in section 4. Done on the XM5: the noise control mode, ambient level, focus on
    voice, noise button, equaliser, DSEE, Speak-to-Chat, pause when removed, touch panel, the phone's own voice
-   assistant, voice guidance, connection priority and auto power off. Then multipoint.
+   assistant, voice guidance, connection priority, auto power off and multipoint.
 3. **Restore** from a backup: show the differences, ask, then write only those.
 4. **KDE.** Not designed. Likely a Plasma widget that runs `earcup --json`. A daemon only if it has to follow changes
    live (the headset does send notifications while connected).
@@ -251,14 +266,11 @@ after it, which mos9527 describes too, is recognised as well. Tried without `94 
 - Firmware 2.5.1 is out; everything measured here is from 2.3.1. After an update: compare with the backup, record the
   replies again, and try each change again.
 - Whether the ambient level can be changed while noise control is off (unknown; refused for now).
-- Whether multipoint can be switched at all on the XM5 (`d8 d2 00 V`; not tried). From source:
-  - A WF-LC900 holds the change back and asks `07` first, because it drops all its connections (mos9527, pull request 64).
-    `06` is the same question with LDAC being disabled as well.
-  - Gadgetbridge (Codeberg, December 2026) always sends `98 00 06 01` after the change, for on and off, without waiting for
-    a question. It uses `d8 d1` for it, which on the XM5 is the touch panel.
-  - On a LinkBuds S no write stuck, not even with alerts on (mos9527, issue 74).
-  - So first find out which question the XM5 asks, with alerts on and no answer: with the touch panel, that changed nothing.
-    A yes to `06` or `07` has to be agreed first.
+- Multipoint on other models. From source: a WF-LC900 asks `07` for off, as the XM5 does (mos9527, pull request 64). On a
+  LinkBuds S no write stuck, not even with alerts on (mos9527, issue 74), though its reply to `d0 d2` has the same summary
+  as the XM5's, `MULTIPOINT_SETTING_SUMMARY_LDAC_AVAILABLE`. Gadgetbridge (Codeberg, December 2026) always sends
+  `98 00 06 01` after the change without waiting for a question, and uses `d8 d1`, which on the XM5 is the touch panel.
+- Switching multipoint while a second device is connected (not tried).
 - Whether the computer gets back to a music codec by itself after a change to stable connection (undone after about 15 s).
 - How two apps get along: what happens when Sony's app is connected at the same time (unknown).
 - Whether the levels can be read right after the ACK, without waiting 2 s for an announcement that doesn't come (not

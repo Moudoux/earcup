@@ -606,7 +606,7 @@ pub(crate) fn voice_assistant(byte: u8) -> Option<&'static str> {
 
 /// The names of general settings that earcup knows.
 pub(crate) const TOUCH_PANEL: &str = "TOUCH_PANEL_SETTING";
-const MULTIPOINT: &str = "MULTIPOINT_SETTING";
+pub(crate) const MULTIPOINT: &str = "MULTIPOINT_SETTING";
 
 /// The name in the reply `d1 <subject> <type> <format> <length> <name> <length> <summary>`.
 pub(crate) fn general_name(info: &[u8]) -> Option<&[u8]> {

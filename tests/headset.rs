@@ -10,10 +10,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use earcup::backup::{Backup, differences, ensure, latest};
 use earcup::change::{
-    Changed, ChatOption, ChatOptions, NoiseSetting, set_auto_power_off, set_chat_option,
-    set_connection_priority, set_dsee, set_levels, set_noise_button, set_noise_control,
-    set_pause_when_removed, set_phone_assistant, set_preset, set_speak_to_chat, set_touch_panel,
-    set_voice_guidance,
+    Changed, ChatOption, ChatOptions, Multipoint, NoiseSetting, multipoint, set_auto_power_off,
+    set_chat_option, set_connection_priority, set_dsee, set_levels, set_multipoint,
+    set_noise_button, set_noise_control, set_pause_when_removed, set_phone_assistant, set_preset,
+    set_speak_to_chat, set_touch_panel, set_voice_guidance,
 };
 use earcup::frame::{ACK, Decoder, Frame};
 use earcup::readout::{Bytes, Functions, Readout, Replies, identify, read};
@@ -58,6 +58,10 @@ struct FakeHeadset {
     held: Option<(u8, Vec<u8>)>,
     /// Whether this connection said that the headset can ask questions.
     alerts: bool,
+    /// Only multipoint may be switched, and not the touch panel, which is otherwise the only one.
+    multipoint: bool,
+    /// The headset closed the connection.
+    closed: bool,
     acks: usize,
     sent: usize,
 }
@@ -75,14 +79,24 @@ enum OnChange {
     AskToReconnect,
     /// Ask this about any change, which gets no answer.
     AskThis(u8),
+    /// Ask whether it may drop its connections, and on a yes make the change and do that.
+    AskAndDrop(Hangup),
     /// Make it, and switch the mode too, as if the button was pressed meanwhile.
     MakeAndSwitchMode,
     /// Make it, but voice guidance comes back in another language.
     MakeInAnotherLanguage,
     /// Lose it once.
     LoseThenMake,
-    /// Lose this and everything after it.
+    /// Lose this and everything after it, but not the message that allows questions.
     GoSilent,
+}
+
+/// How far it gets before the connection is gone. Not measured, so all of them are tried.
+#[derive(Clone, Copy, PartialEq)]
+enum Hangup {
+    BeforeTheAck,
+    AfterTheAck,
+    AfterAnnouncing,
 }
 
 fn unhex(text: &str) -> Vec<u8> {
@@ -130,10 +144,32 @@ impl FakeHeadset {
         if let [0x98, 0x00, message, 1] = *change {
             let (asked, held) = self.held.take().expect("an answer needs a question");
             assert_eq!(message, asked, "an answer to another question");
+            assert_eq!(message == 0x07, self.multipoint, "not an agreed answer");
             self.apply(0x0c, &held);
+            if let Some(OnChange::AskAndDrop(how)) = self.changes {
+                self.closed = true;
+                if how == Hangup::BeforeTheAck {
+                    self.outbox.clear();
+                }
+            }
             return;
         }
-        if let Some(OnChange::AskThis(message)) = self.changes {
+        if change[0] == 0xd8 {
+            let ask = [0xd0, change[1], 1];
+            let (_, _, info) = self.replies.iter().find(|(_, q, _)| q == &ask).unwrap();
+            let name: &[u8] = if self.multipoint {
+                b"\x12MULTIPOINT_SETTING"
+            } else {
+                b"\x13TOUCH_PANEL_SETTING"
+            };
+            assert!(info[4..].starts_with(name), "{info:02x?}");
+        }
+        let question = match self.changes {
+            Some(OnChange::AskThis(message)) => Some(message),
+            Some(OnChange::AskAndDrop(_)) => Some(0x07),
+            _ => None,
+        };
+        if let Some(message) = question {
             self.held = Some((message, change.to_vec()));
             self.say(0x0c, &[0x99, 0x00, message, 1]);
             return;
@@ -156,19 +192,14 @@ impl FakeHeadset {
         if self.changes == Some(OnChange::Ignore) {
             return;
         }
-        if change[0] == 0xd8 {
-            let ask = [0xd0, change[1], 1];
-            let (_, _, info) = self.replies.iter().find(|(_, q, _)| q == &ask).unwrap();
-            assert!(info[5..].starts_with(b"TOUCH_PANEL_SETTING"), "{info:02x?}");
-            if !self.alerts {
-                // As measured: it announces the old value, and keeps it.
-                let get = [0xd6, change[1]];
-                let (_, _, old) = self.replies.iter().find(|(_, q, _)| q == &get).unwrap();
-                let mut old = old.clone();
-                old[0] = 0xd9;
-                self.say(0x0c, &old);
-                return;
-            }
+        if change[0] == 0xd8 && !self.alerts {
+            // As measured with the touch panel: it announces the old value, and keeps it.
+            let get = [0xd6, change[1]];
+            let (_, _, old) = self.replies.iter().find(|(_, q, _)| q == &get).unwrap();
+            let mut old = old.clone();
+            old[0] = 0xd9;
+            self.say(0x0c, &old);
+            return;
         }
         // A setting is asked for with the command two below the one that changes it.
         let get = [change[0] - 2, change[1]];
@@ -210,7 +241,14 @@ impl FakeHeadset {
         self.replies[i].2 = reply.clone();
         // As measured: levels of the equaliser aren't announced, all else is.
         let is_levels = get == EQ_GET && change[3] > 0;
-        if self.changes != Some(OnChange::MakeSilently) && !is_levels {
+        let is_silent = matches!(
+            self.changes,
+            Some(
+                OnChange::MakeSilently
+                    | OnChange::AskAndDrop(Hangup::BeforeTheAck | Hangup::AfterTheAck)
+            )
+        );
+        if !is_silent && !is_levels {
             reply[0] = change[0] + 1;
             if get == GUIDANCE_GET {
                 // As measured: announced without the language.
@@ -219,7 +257,7 @@ impl FakeHeadset {
             self.say(table, &reply);
         }
         // As measured: without the touch panel there is no voice assistant either.
-        if change[0] == 0xd8 && change[3] == 1 {
+        if change[0] == 0xd8 && change[3] == 1 && !self.multipoint {
             let mut known = self.replies.iter_mut();
             let (_, _, reply) = known.find(|(_, q, _)| q == &[0xf6, 0x04]).unwrap();
             *reply = vec![0xf7, 0x04, 0xff];
@@ -236,6 +274,9 @@ impl FakeHeadset {
 
 impl Link for &mut FakeHeadset {
     fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if self.closed {
+            return Err(ErrorKind::BrokenPipe.into());
+        }
         self.decoder.push(bytes);
         while let Some(frame) = self.decoder.next_frame() {
             if frame.kind == ACK {
@@ -256,7 +297,7 @@ impl Link for &mut FakeHeadset {
                             | [0x68, 0x17, 1, 0..=1, 0..=1, 0..=1, 0..=20]
                                                                | [0x68, 0x30, 1..=4]
                                                                | [0x94, 0x00, 0]
-                                                               | [0x98, 0x00, 0x0a | 0x0c, 1]
+                                                               | [0x98, 0x00, 0x07 | 0x0a | 0x0c, 1]
                                                                | [0xd8, 0xd1..=0xd4, 0, 0..=1]
                                                                | [0xe8, 0x00..=0x01, 0..=1]
                                                                | [0xf8, 0x01, 0..=1]
@@ -280,7 +321,7 @@ impl Link for &mut FakeHeadset {
                     "not an agreed change: {frame:02x?}"
                 );
                 match self.changes {
-                    Some(OnChange::GoSilent) => self.lose = usize::MAX,
+                    Some(OnChange::GoSilent) if frame.payload[0] != 0x94 => self.lose = usize::MAX,
                     Some(OnChange::LoseThenMake) => {
                         (self.lose, self.changes) = (1, Some(OnChange::Make));
                     }
@@ -312,6 +353,9 @@ impl Link for &mut FakeHeadset {
     }
 
     fn receive(&mut self, buffer: &mut [u8], timeout: Duration) -> io::Result<usize> {
+        if self.outbox.is_empty() && self.closed {
+            return Ok(0);
+        }
         if self.outbox.is_empty() {
             std::thread::sleep(timeout);
             return Err(ErrorKind::TimedOut.into());
@@ -970,6 +1014,7 @@ fn connected<'a, T>(
     change: impl FnOnce(&mut Session<&'a mut FakeHeadset>, &Functions) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     (headset.expected, headset.alerts, headset.held) = (0, false, None);
+    headset.closed = false;
     let short = Duration::from_millis(20);
     let mut session = Session::new(headset).with_waits(short, short);
     let functions = identify(&mut session)?.functions;
@@ -1324,6 +1369,155 @@ fn the_touch_panel_needs_a_known_state_and_has_to_stick() {
     let error = format!("{:#}", switch_touch(&mut headset, false).unwrap_err());
     let expected = "touch panel: the headset didn't keep the change: asked for off, but it has on";
     assert_eq!(error, expected);
+}
+
+fn try_multipoint(headset: &mut FakeHeadset, on: bool) -> anyhow::Result<Multipoint> {
+    headset.multipoint = true;
+    connected(headset, |session, functions| {
+        set_multipoint(session, functions, on)
+    })
+}
+
+fn switch_multipoint(headset: &mut FakeHeadset, on: bool) -> anyhow::Result<Changed<bool>> {
+    match try_multipoint(headset, on)? {
+        Multipoint::Changed(changed) => Ok(changed),
+        Multipoint::Dropped => panic!("the connection was lost"),
+    }
+}
+
+#[test]
+fn multipoint_drops_the_connection_and_is_read_over_a_new_one() {
+    for (recording, subject) in [(XM5.to_owned(), 0xd2), (with_names_swapped(), 0xd1)] {
+        let before = read_from(&mut FakeHeadset::new(&recording)).unwrap();
+        for how in [
+            Hangup::BeforeTheAck,
+            Hangup::AfterTheAck,
+            Hangup::AfterAnnouncing,
+        ] {
+            let mut headset = FakeHeadset::new(&recording);
+            headset.changes = Some(OnChange::AskAndDrop(how));
+            for (on, value) in [(false, 1), (true, 0)] {
+                headset.changed.clear();
+                let result = try_multipoint(&mut headset, on).unwrap();
+                assert_eq!(result, Multipoint::Dropped);
+                let sent = [
+                    vec![0x94, 0, 0],
+                    vec![0xd8, subject, 0, value],
+                    vec![0x98, 0, 0x07, 1],
+                ];
+                assert_eq!(headset.changed, sent);
+                headset.outbox.clear();
+                headset.decoder = Decoder::default();
+                assert_eq!(connected(&mut headset, multipoint).unwrap(), on);
+            }
+            headset.expected = 0;
+            let after = read_from(&mut headset).unwrap();
+            assert_eq!(differences(&before.replies, &after.replies), []);
+        }
+    }
+}
+
+/// A yes that the headset takes without dropping the connection.
+#[test]
+fn a_question_about_multipoint_gets_a_yes() {
+    let mut headset = FakeHeadset::new(XM5);
+    headset.changes = Some(OnChange::AskThis(0x07));
+    let changed = switch_multipoint(&mut headset, false).unwrap();
+    assert_eq!((changed.before, changed.after), (true, false));
+    let sent = ["94 00 00", "d8 d2 00 01", "98 00 07 01"];
+    assert_eq!(headset.changed, sent.map(unhex));
+}
+
+/// That it also disables LDAC, and the questions that the touch panel gets a yes to.
+#[test]
+fn other_questions_about_multipoint_get_no_answer() {
+    for (recording, subject) in [(XM5.to_owned(), 0xd2), (with_names_swapped(), 0xd1)] {
+        for (message, on) in [0x06, 0x0a, 0x0c]
+            .into_iter()
+            .flat_map(|message| [(message, false), (message, true)])
+        {
+            let now = [0xd7, subject, 0, u8::from(on)];
+            let mut headset = FakeHeadset::new(&recording).with(&[0xd6, subject], Some(&now));
+            let before = read_from(&mut headset).unwrap();
+            headset.changes = Some(OnChange::AskThis(message));
+            let error = format!("{:#}", switch_multipoint(&mut headset, on).unwrap_err());
+            let (wanted, has) = if on { ("on", "off") } else { ("off", "on") };
+            let expected = format!(
+                "multipoint: the headset asks for a confirmation first (alert {message:02x}, type \
+                 01), which earcup doesn't give: asked for {wanted}, but it has {has}"
+            );
+            assert_eq!(error, expected);
+            let sent = [vec![0x94, 0, 0], vec![0xd8, subject, 0, u8::from(!on)]];
+            assert_eq!(headset.changed, sent);
+            headset.expected = 0;
+            let after = read_from(&mut headset).unwrap();
+            assert_eq!(differences(&before.replies, &after.replies), []);
+            assert_eq!(headset.acks, headset.sent, "every message gets one ACK");
+        }
+    }
+}
+
+/// In case the headset asks nothing. The fake also fails the test if the number isn't multipoint's.
+#[test]
+fn switches_multipoint_whichever_number_it_has() {
+    for (recording, sent) in [
+        (XM5.to_owned(), ["d8 d2 00 01", "d8 d2 00 00"]),
+        (with_names_swapped(), ["d8 d1 00 01", "d8 d1 00 00"]),
+    ] {
+        let before = read_from(&mut FakeHeadset::new(&recording)).unwrap();
+        for on_change in [OnChange::Make, OnChange::MakeSilently] {
+            let mut headset = FakeHeadset::new(&recording);
+            (headset.changes, headset.chatty) = (Some(on_change), true);
+            let changed = switch_multipoint(&mut headset, false).unwrap();
+            assert_eq!((changed.before, changed.after), (true, false));
+            headset.expected = 0;
+            let after = read_from(&mut headset).unwrap();
+            let expected = [["Multipoint", "on", "off"].map(str::to_owned).into()];
+            assert_eq!(differences(&before.replies, &after.replies), expected);
+
+            switch_multipoint(&mut headset, true).unwrap();
+            let [off, on] = sent;
+            let sent = ["94 00 00", off, "94 00 00", on];
+            assert_eq!(headset.changed, sent.map(unhex));
+            headset.expected = 0;
+            let after = read_from(&mut headset).unwrap();
+            assert_eq!(differences(&before.replies, &after.replies), []);
+        }
+    }
+}
+
+#[test]
+fn multipoint_needs_a_known_state_and_has_to_stick() {
+    // The fake fails the test if any change is sent in the first three.
+    let changed = switch_multipoint(&mut FakeHeadset::new(XM5), true).unwrap();
+    assert_eq!((changed.before, changed.after), (true, true));
+
+    let mut odd = FakeHeadset::new(XM5).with(&[0xd6, 0xd2], Some(&unhex("d7 d2 01 00")));
+    let error = switch_multipoint(&mut odd, false).unwrap_err();
+    assert!(format!("{error:#}").contains("d7 d2 01 00"), "{error:#}");
+
+    // One letter less: another setting.
+    let other = "d1 d2 00 01 11 4d 55 4c 54 49 50 4f 49 4e 54 5f 53 45 54 54 49 4e 00";
+    let mut other = FakeHeadset::new(XM5).with(&[0xd0, 0xd2, 1], Some(&unhex(other)));
+    let error = switch_multipoint(&mut other, false)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("no setting for multipoint"), "{error}");
+
+    for (on_change, expected) in [
+        (
+            OnChange::Ignore,
+            "didn't keep the change: asked for off, but it has on",
+        ),
+        // Before any question.
+        (OnChange::GoSilent, "may or may not have changed"),
+    ] {
+        let mut headset = FakeHeadset::new(XM5);
+        headset.changes = Some(on_change);
+        let error = format!("{:#}", switch_multipoint(&mut headset, false).unwrap_err());
+        assert!(error.contains(expected), "{error}");
+        assert!(!error.contains("nothing changed"), "{error}");
+    }
 }
 
 fn switch_guidance(headset: &mut FakeHeadset, on: bool) -> anyhow::Result<Changed<bool>> {

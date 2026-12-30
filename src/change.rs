@@ -29,8 +29,8 @@ const fn is_allowed(table: Table, command: u8, subject: u8) -> bool {
                 | (0x68, 0x17) // noise control
                 | (0x68, 0x30) // noise button
                 | (0x94, 0x00) // asking before some changes
-                | (0x98, 0x00) // yes, for the touch panel only
-                | (0xd8, 0xd1..=0xd4) // general settings, for the touch panel only
+                | (0x98, 0x00) // yes, for the touch panel and multipoint only
+                | (0xd8, 0xd1..=0xd4) // general settings, for the touch panel and multipoint only
                 | (0xe8, 0x00) // connection priority
                 | (0xe8, 0x01) // DSEE
                 | (0xf8, 0x01) // pause when removed
@@ -46,6 +46,8 @@ const fn is_allowed(table: Table, command: u8, subject: u8) -> bool {
 pub struct Change {
     table: Table,
     bytes: Vec<u8>,
+    /// The question that whoever asks for this change has agreed to. Most have none.
+    agreed: Option<Alert>,
 }
 
 impl Change {
@@ -60,6 +62,7 @@ impl Change {
         Self {
             table: Table::One,
             bytes: [&[COMMAND, SUBJECT], values].concat(),
+            agreed: None,
         }
     }
 
@@ -74,6 +77,7 @@ impl Change {
         Self {
             table: Table::Two,
             bytes: [&[COMMAND, SUBJECT], values].concat(),
+            agreed: None,
         }
     }
 
@@ -157,19 +161,33 @@ impl Change {
     }
 
     /// Yes to a question that belongs to this change: whoever asked for the change agreed to it.
-    /// `None` for all others, such as those before the headset drops its connections.
+    /// `None` for all others.
     pub(crate) fn answer_to(&self, alert: Alert) -> Option<Self> {
-        let message = match (&self.bytes[..], alert) {
-            // The general setting is the touch panel: off, and on.
-            ([0xd8, _, 0, 1], Alert::TOUCH_PANEL_OFF) => Alert::TOUCH_PANEL_OFF.message,
-            ([0xd8, _, 0, 0], Alert::TOUCH_PANEL_ON) => Alert::TOUCH_PANEL_ON.message,
-            _ => return None,
-        };
-        Some(Self::new::<0x98, 0x00>(&[message, 1]))
+        let agreed = self.agreed.filter(|agreed| *agreed == alert)?;
+        Some(Self::new::<0x98, 0x00>(&[agreed.message, 1]))
+    }
+
+    /// Switches the touch panel, which is the general setting with this number. Agrees to the
+    /// question that the headset asks about it.
+    fn touch_panel(subject: u8, on: bool) -> Option<Self> {
+        let agreed = Some(if on {
+            Alert::TOUCH_PANEL_ON
+        } else {
+            Alert::TOUCH_PANEL_OFF
+        });
+        Self::general(subject, on).map(|change| Self { agreed, ..change })
+    }
+
+    /// Switches multipoint, which is the general setting with this number. Agrees that the headset
+    /// drops its connections for it, but not that it disables LDAC, which is another question.
+    fn multipoint(subject: u8, on: bool) -> Option<Self> {
+        let agreed = Some(Alert::MULTIPOINT);
+        Self::general(subject, on).map(|change| Self { agreed, ..change })
     }
 
     /// Switches a general setting. Which one a number is differs between models, so ask the
-    /// headset for its name first. The type is 0, a switch, and then 0 is on.
+    /// headset for its name first. The type is 0, a switch, and then 0 is on. Agrees to no
+    /// question.
     fn general(subject: u8, on: bool) -> Option<Self> {
         let values = [0, u8::from(!on)];
         Some(match subject {
@@ -596,36 +614,105 @@ pub fn set_touch_panel<L: Link>(
     functions: &Functions,
     on: bool,
 ) -> Result<(Changed<bool>, Changed<Option<&'static str>>)> {
+    let (subject, item) = find_general(session, functions, settings::TOUCH_PANEL)?
+        .context("nothing changed: the headset has no setting for a touch panel")?;
+    let change = Change::touch_panel(subject, on).context("not a general setting")?;
+    let before = assistant(session, functions);
+    let changed = switch_general(session, functions, item, &change, on).context("touch panel")?;
+    let after = assistant(session, functions);
+    Ok((changed, Changed { before, after }))
+}
+
+/// The connection was lost after a yes to the headset's question.
+#[derive(Debug)]
+struct Dropped;
+
+impl Display for Dropped {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(
+            "the connection was lost after a yes to the headset's question, so the setting may or \
+             may not have changed; `earcup` shows it",
+        )
+    }
+}
+
+/// How far switching multipoint got.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Multipoint {
+    /// It was read back.
+    Changed(Changed<bool>),
+    /// The headset dropped the connection, as it said it would. Whether it made the change has to
+    /// be read over a new one, with [`multipoint`].
+    Dropped,
+}
+
+/// Switches multipoint, a connection to two devices at once, on or off, and reads it back if the
+/// connection is still there.
+///
+/// It is found by its name, like the touch panel. The WH-1000XM5 asks first whether it may drop
+/// all its connections, which gets a yes. Any other question gets no answer and is an error.
+pub fn set_multipoint<L: Link>(
+    session: &mut Session<L>,
+    functions: &Functions,
+    on: bool,
+) -> Result<Multipoint> {
+    let (subject, item) = find_general(session, functions, settings::MULTIPOINT)?
+        .context("nothing changed: the headset has no setting for multipoint")?;
+    let change = Change::multipoint(subject, on).context("not a general setting")?;
+    match switch_general(session, functions, item, &change, on) {
+        Ok(changed) => Ok(Multipoint::Changed(changed)),
+        Err(error) if error.is::<Dropped>() => Ok(Multipoint::Dropped),
+        Err(error) => Err(error.context("multipoint")),
+    }
+}
+
+/// Reads whether multipoint is on.
+pub fn multipoint<L: Link>(session: &mut Session<L>, functions: &Functions) -> Result<bool> {
+    let (subject, item) = find_general(session, functions, settings::MULTIPOINT)?
+        .context("the headset has no setting for multipoint")?;
+    let decode = |reply: &[u8]| decode_general(subject, reply);
+    Ok(current(session, functions, item, decode)?.0)
+}
+
+/// Finds a general setting by the name the headset gives it. Returns its number, and the
+/// question for its value.
+fn find_general<L: Link>(
+    session: &mut Session<L>,
+    functions: &Functions,
+    wanted: &str,
+) -> Result<Option<(u8, &'static Item)>> {
     let whole = |reply: &[u8]| Some(reply.to_vec());
     for (name, value) in &GENERAL {
-        if !name.applies(functions.of(Table::One)) {
-            continue;
+        if name.applies(functions.of(Table::One)) {
+            let info = current(session, functions, name, whole)?;
+            if settings::general_name(&info) == Some(wanted.as_bytes()) {
+                return Ok(Some((value.query.payload()[1], value)));
+            }
         }
-        let info = current(session, functions, name, whole)?;
-        if settings::general_name(&info) != Some(settings::TOUCH_PANEL.as_bytes()) {
-            continue;
-        }
-        let subject = value.query.payload()[1];
-        let change = Change::general(subject, on).context("not a general setting")?;
-        let decode = |reply: &[u8]| decode_general(subject, reply);
-        let before = current(session, functions, value, decode)?;
-        let assistant = assistant(session, functions);
-        let wanted = OnOff(on);
-        let changed = if wanted == before {
-            let after = before;
-            Changed { before, after }
-        } else {
-            allow_questions(session, functions)?;
-            let made = make(session, value, decode, &change, before, wanted);
-            made.context("touch panel")?
-        };
-        let assistant = Changed {
-            before: assistant,
-            after: self::assistant(session, functions),
-        };
-        return Ok((changed.map(|state| state.0), assistant));
     }
-    bail!("nothing changed: the headset has no setting for a touch panel")
+    Ok(None)
+}
+
+/// Makes a change that switches a general setting, unless it already is that way.
+fn switch_general<L: Link>(
+    session: &mut Session<L>,
+    functions: &Functions,
+    item: &Item,
+    change: &Change,
+    on: bool,
+) -> Result<Changed<bool>> {
+    let subject = item.query.payload()[1];
+    let decode = |reply: &[u8]| decode_general(subject, reply);
+    let before = current(session, functions, item, decode)?;
+    let wanted = OnOff(on);
+    let changed = if wanted == before {
+        let after = before;
+        Changed { before, after }
+    } else {
+        allow_questions(session, functions)?;
+        make(session, item, decode, change, before, wanted)?
+    };
+    Ok(changed.map(|state| state.0))
 }
 
 /// The voice assistant, or `None` if the headset has none to choose or it isn't known.
@@ -737,8 +824,15 @@ fn make<L: Link, T: PartialEq + Display>(
 ) -> Result<Changed<T>> {
     let name = item.key.replace('_', " ");
     let unsure = || format!("the {name} may or may not have changed; `earcup` shows it");
-    let alert = session.change(change).with_context(unsure)?;
-    let reply = session.ask(&item.query).with_context(unsure)?;
+    let changed = session.change(change);
+    let read = changed.and_then(|alert| Ok((alert, session.ask(&item.query)?)));
+    let (alert, reply) = read.map_err(|error| {
+        if session.said_yes() {
+            error.context(Dropped)
+        } else {
+            error.context(unsure())
+        }
+    })?;
     let after = reply.as_deref().and_then(&decode).with_context(unsure)?;
     if after != wanted {
         if let Some(Alert { message, kind }) = alert {
@@ -1052,6 +1146,9 @@ mod tests {
                     continue;
                 };
                 assert_eq!(change.payload(), [0xd8, subject, 0, value]);
+                for same in [Change::touch_panel, Change::multipoint] {
+                    assert_eq!(same(subject, on).unwrap().payload(), change.payload());
+                }
                 let reply = [0xd7, subject, 0, value];
                 assert_eq!(decode_general(subject, &reply), Some(OnOff(on)));
                 assert!(change.is_announced_by(0x0c, &[0xd9, subject, 0, value]));
@@ -1069,14 +1166,23 @@ mod tests {
     }
 
     #[test]
-    fn only_the_questions_about_the_touch_panel_get_a_yes() {
-        let general = |on| Change::general(0xd1, on).unwrap();
+    fn only_the_agreed_questions_get_a_yes() {
+        let panel = |on| Change::touch_panel(0xd1, on).unwrap();
+        let multipoint = |on| Change::multipoint(0xd2, on).unwrap();
+        // One that is neither, whichever number it has.
+        let general = |subject, on| Change::general(subject, on).unwrap();
         for message in 0..=255 {
             for kind in 0..=3 {
                 let alert = Alert { message, kind };
                 for (change, expected) in [
-                    (general(false), Some(0x0a)),
-                    (general(true), Some(0x0c)),
+                    (panel(false), Some(0x0a)),
+                    (panel(true), Some(0x0c)),
+                    (multipoint(false), Some(0x07)),
+                    (multipoint(true), Some(0x07)),
+                    (general(0xd1, false), None),
+                    (general(0xd1, true), None),
+                    (general(0xd2, false), None),
+                    (general(0xd2, true), None),
                     (Change::dsee(false), None),
                     (Change::pause_when_removed(false), None),
                     (Change::preset(Preset(0xa0)), None),

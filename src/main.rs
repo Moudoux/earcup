@@ -1,7 +1,8 @@
 use std::io::{self, ErrorKind, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::SystemTime;
+use std::thread::sleep;
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -10,7 +11,9 @@ use serde_json::json;
 
 use earcup::backup::{self, Backup};
 use earcup::bluetooth::{Address, Rfcomm, connected_devices, service_channel};
-use earcup::change::{self, AmbientLevel, BandLevel, Changed, ChatOption, NoiseSetting};
+use earcup::change::{
+    self, AmbientLevel, BandLevel, Changed, ChatOption, Multipoint, NoiseSetting,
+};
 use earcup::functions;
 use earcup::query::Table;
 use earcup::readout;
@@ -112,6 +115,9 @@ enum Setting {
     AutoPowerOff { when: PowerOff },
     /// The touch controls on the ear cup
     TouchPanel { state: Switch },
+    /// Stay connected to two devices at once. The headphones drop all their Bluetooth connections
+    /// to change it
+    Multipoint { state: Switch },
     /// Which voice assistant the headphones start
     VoiceAssistant { assistant: Assistant },
     /// The spoken messages
@@ -162,7 +168,8 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: &Cli) -> Result<(String, ExitCode)> {
-    let mut session = Session::new(connect(cli.device)?).with_trace(cli.trace);
+    let (device, channel) = find(cli.device)?;
+    let mut session = Session::new(connect(device, channel)?).with_trace(cli.trace);
     let mut code = ExitCode::SUCCESS;
     let text = match cli.command.as_ref().unwrap_or(&Command::Status) {
         Command::Status => {
@@ -351,6 +358,19 @@ fn run(cli: &Cli) -> Result<(String, ExitCode)> {
                     }
                     ("touch_panel", "Touch panel", values(changed)?)
                 }
+                Setting::Multipoint { state } => {
+                    let on = matches!(state, Switch::On);
+                    let changed = match change::set_multipoint(&mut session, functions, on)? {
+                        Multipoint::Changed(changed) => changed,
+                        Multipoint::Dropped => {
+                            // Close this side too.
+                            drop(session);
+                            let after = multipoint_after_drop(device, on, cli.trace)?;
+                            Changed { before: !on, after }
+                        }
+                    };
+                    ("multipoint", "Multipoint", values(changed)?)
+                }
                 Setting::VoiceAssistant {
                     assistant: Assistant::Phone,
                 } => {
@@ -432,8 +452,59 @@ fn plain(value: &serde_json::Value) -> String {
     }
 }
 
-fn connect(device: Option<Address>) -> Result<Rfcomm> {
-    let (device, channel) = match device {
+/// Waits for the headphones to come back after they dropped the connection to switch multipoint,
+/// and reads it over a new one.
+fn multipoint_after_drop(device: Address, on: bool, trace: bool) -> Result<bool> {
+    const LIMIT: Duration = Duration::from_secs(60);
+    const HINT_AFTER: Duration = Duration::from_secs(8);
+
+    eprintln!("earcup: the headphones dropped their connections to do this; waiting for them");
+    let start = Instant::now();
+    let mut hinted = false;
+    read_until(LIMIT, Duration::from_secs(1), on, || {
+        // Asking a device that isn't connected would make a connection without sound.
+        if !connected_devices()?.contains(&device) {
+            if !hinted && start.elapsed() > HINT_AFTER {
+                hinted = true;
+                eprintln!("earcup: they aren't back yet; connect them again as you usually do");
+            }
+            bail!("the headphones aren't connected");
+        }
+        let (device, channel) = find(Some(device))?;
+        let mut session = Session::new(connect(device, channel)?).with_trace(trace);
+        let functions = readout::identify(&mut session)?.functions;
+        change::multipoint(&mut session, &functions)
+    })
+}
+
+/// Reads multipoint until it is `wanted` or the time is up: right after a dropped connection,
+/// reading can fail, or still give the old state.
+fn read_until(
+    limit: Duration,
+    pause: Duration,
+    wanted: bool,
+    mut read: impl FnMut() -> Result<bool>,
+) -> Result<bool> {
+    let start = Instant::now();
+    loop {
+        let state = read();
+        if matches!(state, Ok(on) if on == wanted) {
+            return state;
+        }
+        if start.elapsed() >= limit {
+            state.context(
+                "multipoint may or may not have changed: the headphones didn't come back in time. \
+                 Connect them again; `earcup` shows it",
+            )?;
+            bail!("the headset said it would switch multipoint, but it didn't");
+        }
+        sleep(pause);
+    }
+}
+
+/// The headset and the channel of its settings service.
+fn find(device: Option<Address>) -> Result<(Address, u8)> {
+    Ok(match device {
         Some(device) => {
             let channel = service_channel(device)
                 .with_context(|| format!("can't reach {device}; is it connected?"))?;
@@ -461,7 +532,10 @@ fn connect(device: Option<Address>) -> Result<Rfcomm> {
                 }
             }
         }
-    };
+    })
+}
+
+fn connect(device: Address, channel: u8) -> Result<Rfcomm> {
     Rfcomm::connect(device, channel).context("can't connect to the headset's settings service")
 }
 
@@ -478,6 +552,22 @@ fn table(rows: &[(String, String)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multipoint_is_read_until_it_changed_or_the_time_is_up() {
+        let read = |limit, mut states: Vec<Result<bool>>| {
+            states.reverse();
+            let next = || states.pop().unwrap_or_else(|| bail!("gone"));
+            read_until(limit, Duration::from_millis(1), false, next)
+        };
+        let long = Duration::from_secs(60);
+        let states = vec![Err(anyhow::anyhow!("gone")), Ok(true), Ok(false)];
+        assert!(!read(long, states).unwrap());
+        let error = read(Duration::ZERO, vec![]).unwrap_err().to_string();
+        assert!(error.contains("may or may not have changed"), "{error}");
+        let error = read(Duration::ZERO, vec![Ok(true)]).unwrap_err();
+        assert!(error.to_string().contains("but it didn't"), "{error}");
+    }
 
     #[test]
     fn the_voice_assistant_is_mentioned_when_it_matters() {

@@ -38,6 +38,11 @@ impl Alert {
         message: 0x0c,
         kind: 1,
     };
+    /// Multipoint, on or off: the headset will drop all its connections.
+    pub(crate) const MULTIPOINT: Self = Self {
+        message: 0x07,
+        kind: 1,
+    };
 
     fn read(frame: &Frame) -> Option<Self> {
         match frame.payload[..] {
@@ -77,6 +82,8 @@ pub struct Session<L> {
     ack_wait: Duration,
     reply_wait: Duration,
     trace: bool,
+    /// Whether the last change got as far as a yes to the headset's question.
+    said_yes: bool,
 }
 
 impl<L: Link> Session<L> {
@@ -88,6 +95,7 @@ impl<L: Link> Session<L> {
             ack_wait: Duration::from_secs(1),
             reply_wait: Duration::from_secs(2),
             trace: false,
+            said_yes: false,
         }
     }
 
@@ -153,13 +161,21 @@ impl<L: Link> Session<L> {
     /// Says yes, once, if the headset asks a question that belongs to the change. Returns the
     /// question that is left unanswered, if any.
     pub fn change(&mut self, change: &Change) -> Result<Option<Alert>> {
+        self.said_yes = false;
         let mut heard = Heard::default();
         self.deliver(change, change, &mut heard)?;
         if let Some(answer) = heard.answer(change) {
             heard.alert = None;
+            self.said_yes = true;
             self.deliver(&answer, change, &mut heard)?;
         }
         Ok(heard.alert)
+    }
+
+    /// Whether the last change got as far as a yes. The headset may have been asking whether it
+    /// can drop its connections, so an error after that doesn't mean that the change failed.
+    pub(crate) const fn said_yes(&self) -> bool {
+        self.said_yes
     }
 
     /// Sends a message, and listens until `change` is announced, there is a question to answer,
