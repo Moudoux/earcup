@@ -161,6 +161,13 @@ pub const VOICE_ASSISTANT: Item = Item::setting(
     Query::new(Table::One, 0xf6, 0x04),
 );
 
+/// The spoken messages. The reply also has their language.
+pub const VOICE_GUIDANCE: Item = Item::setting(
+    "voice_guidance",
+    &[0x41, 0x42],
+    Query::new(Table::Two, 0x46, 0x01),
+);
+
 /// The "general settings": the question for the name of each, and for its value. Which number is
 /// which setting differs between models, so go by the name.
 pub const GENERAL: [(Item, Item); 4] = [
@@ -265,7 +272,7 @@ pub const ITEMS: &[Item] = {
         GENERAL[2].1,
         GENERAL[3].0,
         GENERAL[3].1,
-        Item::setting("voice_guidance", &[0x41, 0x42], Query::new(Two, 0x46, 0x01)),
+        VOICE_GUIDANCE,
         Item::setting(
             "voice_guidance_volume",
             &[0x42, 0x43],

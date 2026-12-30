@@ -1,5 +1,5 @@
 //! Every message earcup can send that changes a setting. A [`Change`] can only be made in this
-//! file, from a typed value, and making one whose command and subject aren't on the list
+//! file, from a typed value, and making one whose table, command and subject aren't on the list
 //! doesn't compile. The subject counts too: `f8 0c` is Speak-to-Chat, `f8 09` a factory reset.
 
 use std::fmt::{self, Display};
@@ -10,6 +10,7 @@ use anyhow::{Context, Result, bail};
 use crate::query::{
     DSEE, EQ, EQ_BANDS, EQ_CAPABILITY, GENERAL, Item, NOISE_BUTTON, NOISE_CONTROL,
     PAUSE_WHEN_REMOVED, SPEAK_TO_CHAT, SPEAK_TO_CHAT_CONFIG, Table, VOICE_ASSISTANT,
+    VOICE_GUIDANCE,
 };
 use crate::readout::{Functions, to_hex};
 use crate::session::{Alert, Link, Session};
@@ -18,40 +19,60 @@ use crate::settings::{
     Timeout,
 };
 
-/// The list, as command and subject in table 1. `docs/PLAN.md` has the ones agreed for later.
-const fn is_allowed(command: u8, subject: u8) -> bool {
-    matches!(
-        (command, subject),
-        (0x58, 0x00) // equaliser
-            | (0x68, 0x17) // noise control
-            | (0x68, 0x30) // noise button
-            | (0x94, 0x00) // asking before some changes
-            | (0x98, 0x00) // yes, for the touch panel only
-            | (0xd8, 0xd1..=0xd4) // general settings, for the touch panel only
-            | (0xe8, 0x01) // DSEE
-            | (0xf8, 0x01) // pause when removed
-            | (0xf8, 0x04) // voice assistant, the phone's own only
-            | (0xf8, 0x0c) // Speak-to-Chat
-            | (0xfc, 0x0c) // its options
-    )
+/// The list, as table, command and subject. `docs/PLAN.md` has the ones agreed for later.
+const fn is_allowed(table: Table, command: u8, subject: u8) -> bool {
+    match table {
+        Table::One => matches!(
+            (command, subject),
+            (0x58, 0x00) // equaliser
+                | (0x68, 0x17) // noise control
+                | (0x68, 0x30) // noise button
+                | (0x94, 0x00) // asking before some changes
+                | (0x98, 0x00) // yes, for the touch panel only
+                | (0xd8, 0xd1..=0xd4) // general settings, for the touch panel only
+                | (0xe8, 0x01) // DSEE
+                | (0xf8, 0x01) // pause when removed
+                | (0xf8, 0x04) // voice assistant, the phone's own only
+                | (0xf8, 0x0c) // Speak-to-Chat
+                | (0xfc, 0x0c) // its options
+        ),
+        Table::Two => matches!((command, subject), (0x48, 0x01)), // voice guidance
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Change {
+    table: Table,
     bytes: Vec<u8>,
 }
 
 impl Change {
+    /// A message in table 1, where most settings are.
     fn new<const COMMAND: u8, const SUBJECT: u8>(values: &[u8]) -> Self {
         const {
             assert!(
-                is_allowed(COMMAND, SUBJECT),
+                is_allowed(Table::One, COMMAND, SUBJECT),
                 "not on the list of changes earcup makes"
             );
         }
-        let mut bytes = vec![COMMAND, SUBJECT];
-        bytes.extend(values);
-        Self { bytes }
+        Self {
+            table: Table::One,
+            bytes: [&[COMMAND, SUBJECT], values].concat(),
+        }
+    }
+
+    /// A message in table 2.
+    fn in_table_two<const COMMAND: u8, const SUBJECT: u8>(values: &[u8]) -> Self {
+        const {
+            assert!(
+                is_allowed(Table::Two, COMMAND, SUBJECT),
+                "not on the list of changes earcup makes"
+            );
+        }
+        Self {
+            table: Table::Two,
+            bytes: [&[COMMAND, SUBJECT], values].concat(),
+        }
     }
 
     /// The headset takes the noise control settings only all together. `None` if the level isn't
@@ -113,6 +134,11 @@ impl Change {
         Self::new::<0xf8, 0x04>(&[0x30])
     }
 
+    /// 0 is on. The language isn't sent, though the reply has it: neither source sends it.
+    fn voice_guidance(on: bool) -> Self {
+        Self::in_table_two::<0x48, 0x01>(&[u8::from(!on)])
+    }
+
     /// Tells the headset that it can ask before it makes a change. 0 is on. Not a setting, but
     /// without it the WH-1000XM5 refuses to switch the touch panel off.
     fn alerts() -> Self {
@@ -149,7 +175,7 @@ impl Change {
     }
 
     pub const fn table(&self) -> Table {
-        Table::One
+        self.table
     }
 
     pub fn payload(&self) -> &[u8] {
@@ -161,6 +187,8 @@ impl Change {
         let is_same = match self.bytes[..] {
             // Asked for with 0 levels, announced with the levels it has.
             [0x58, 0x00, preset, 0] => message.starts_with(&[0x59, 0x00, preset]),
+            // The WH-1000XM5 leaves the language out; mos9527 also describes one with it.
+            [0x48, 0x01, value] => message.starts_with(&[0x49, 0x01, value]),
             _ => message.first() == Some(&(self.bytes[0] + 1)) && message[1..] == self.bytes[1..],
         };
         kind == self.table() as u8 && is_same
@@ -250,6 +278,19 @@ impl Display for ChatOptions {
 pub enum ChatOption {
     Sensitivity(Sensitivity),
     Timeout(Timeout),
+}
+
+/// Voice guidance, with the number of its language, which a change has to leave alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VoiceGuidance {
+    on: bool,
+    language: u8,
+}
+
+impl Display for VoiceGuidance {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{} (language {:02x})", OnOff(self.on), self.language)
+    }
 }
 
 /// The settings before and after a change. They are the same if there was nothing to change.
@@ -552,6 +593,25 @@ pub fn set_phone_assistant<L: Link>(
     make(session, item, decode_assistant, &change, before, wanted)
 }
 
+/// Switches the spoken messages on or off, and reads it back. The language has to stay the same.
+pub fn set_voice_guidance<L: Link>(
+    session: &mut Session<L>,
+    functions: &Functions,
+    on: bool,
+) -> Result<Changed<bool>> {
+    let item = &VOICE_GUIDANCE;
+    let before = current(session, functions, item, decode_guidance)?;
+    let wanted = VoiceGuidance { on, ..before };
+    let changed = if wanted == before {
+        let after = before;
+        Changed { before, after }
+    } else {
+        let change = Change::voice_guidance(on);
+        make(session, item, decode_guidance, &change, before, wanted)?
+    };
+    Ok(changed.map(|guidance| guidance.on))
+}
+
 /// Tells the headset that it can ask before it makes a change, if it knows how to.
 fn allow_questions<L: Link>(session: &mut Session<L>, functions: &Functions) -> Result<()> {
     if functions.of(Table::One).contains(&ALERTS) {
@@ -689,6 +749,17 @@ fn decode_assistant(reply: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// The reply to [`VOICE_GUIDANCE`], likewise.
+fn decode_guidance(reply: &[u8]) -> Option<VoiceGuidance> {
+    match *reply {
+        [0x47, 0x01, value, language] => Some(VoiceGuidance {
+            on: settings::on_is_zero(value)?,
+            language,
+        }),
+        _ => None,
+    }
+}
+
 /// The reply about a general setting that is a switch, likewise.
 fn decode_general(subject: u8, reply: &[u8]) -> Option<OnOff> {
     match *reply {
@@ -714,29 +785,31 @@ mod tests {
 
     #[test]
     fn only_the_list_is_allowed() {
-        for command in 0..=255 {
-            for subject in 0..=255 {
-                let listed = [
-                    (0x58, 0x00),
-                    (0x68, 0x17),
-                    (0x68, 0x30),
-                    (0x94, 0x00),
-                    (0x98, 0x00),
-                    (0xd8, 0xd1),
-                    (0xd8, 0xd2),
-                    (0xd8, 0xd3),
-                    (0xd8, 0xd4),
-                    (0xe8, 0x01),
-                    (0xf8, 0x01),
-                    (0xf8, 0x04),
-                    (0xf8, 0x0c),
-                    (0xfc, 0x0c),
-                ];
-                let listed = listed.contains(&(command, subject));
+        let everything = (0..=255).flat_map(|command| (0..=255).map(move |s| (command, s)));
+        for (command, subject) in everything {
+            let listed = [
+                (0x58, 0x00),
+                (0x68, 0x17),
+                (0x68, 0x30),
+                (0x94, 0x00),
+                (0x98, 0x00),
+                (0xd8, 0xd1),
+                (0xd8, 0xd2),
+                (0xd8, 0xd3),
+                (0xd8, 0xd4),
+                (0xe8, 0x01),
+                (0xf8, 0x01),
+                (0xf8, 0x04),
+                (0xf8, 0x0c),
+                (0xfc, 0x0c),
+            ];
+            let one = listed.contains(&(command, subject));
+            let two = (command, subject) == (0x48, 0x01);
+            for (table, listed) in [(Table::One, one), (Table::Two, two)] {
                 assert_eq!(
-                    is_allowed(command, subject),
+                    is_allowed(table, command, subject),
                     listed,
-                    "{command:#x} {subject:#x}"
+                    "{table:?} {command:#x} {subject:#x}"
                 );
             }
         }
@@ -897,6 +970,7 @@ mod tests {
                     (Change::preset(Preset(0xa0)), None),
                     (Change::alerts(), None),
                     (Change::phone_assistant(), None),
+                    (Change::voice_guidance(false), None),
                 ] {
                     let answer = change.answer_to(alert);
                     if kind == 1 && expected == Some(message) {
@@ -919,6 +993,38 @@ mod tests {
         assert_eq!(read(0xff), Some("none"));
         assert_eq!(read(0x77), None);
         assert_eq!(decode_assistant(&[0xf7, 0x04, 0x30, 0]), None);
+    }
+
+    #[test]
+    fn voice_guidance_messages_read_back_the_same() {
+        for (on, value) in [(true, 0), (false, 1)] {
+            let change = Change::voice_guidance(on);
+            assert_eq!(change.payload(), [0x48, 0x01, value]);
+            assert_eq!(change.table(), Table::Two);
+            let language = 1;
+            let expected = Some(VoiceGuidance { on, language });
+            assert_eq!(decode_guidance(&[0x47, 0x01, value, language]), expected);
+            for (kind, message, expected) in [
+                (0x0e, &[0x49, 0x01, value][..], true),
+                (0x0e, &[0x49, 0x01, value, language], true),
+                (0x0e, &[0x49, 0x01, 1 - value, language], false),
+                (0x0e, &[0x49, 0x20, value], false),
+                (0x0e, &[0x47, 0x01, value, language], false),
+                (0x0c, &[0x49, 0x01, value], false),
+                (0x0e, &[], false),
+            ] {
+                let announced = change.is_announced_by(kind, message);
+                assert_eq!(announced, expected, "{kind:02x} {message:02x?}");
+            }
+        }
+        for unknown in [
+            &[0x47, 0x01, 2, 1][..],
+            &[0x47, 0x01, 0],
+            &[0x47, 0x01, 0, 1, 0],
+            &[0x47, 0x20, 0, 1],
+        ] {
+            assert_eq!(decode_guidance(unknown), None, "{unknown:02x?}");
+        }
     }
 
     #[test]

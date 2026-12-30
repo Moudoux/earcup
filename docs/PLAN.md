@@ -8,8 +8,8 @@ someone's code), **measured** (seen on a WH-1000XM5, firmware 2.3.1, 2026-12-30)
 1. **No setting changes without being asked for.** Reading can't change any: `Query` has a private constructor that only
    takes GET commands, checked at compile time. Only `earcup set` sends a `Change`.
 2. **Never send the dangerous ones.** Factory reset is `f8 09 01`, the same command byte (`f8`) as Speak-to-Chat and
-   pause when removed. So `Change` is built per setting from a closed list of command and subject (section 4), also
-   checked at compile time, and the fake headset in the tests refuses everything else. There is never a "send these
+   pause when removed. So `Change` is built per setting from a closed list of table, command and subject (section 4),
+   also checked at compile time, and the fake headset in the tests refuses everything else. There is never a "send these
    bytes" option. Factory reset and firmware update commands (`30`-`3f`) are out for good.
 3. **Go by what the headset says,** not by its model: the function list decides what is asked, and general settings are
    found by name.
@@ -101,7 +101,7 @@ marked yes have been sent to an XM5 and stuck. Sources: mos9527 (`HeadphonesV2.c
 | Asking before a change, for the touch panel and voice assistant | `94 00 00` | mos9527 | yes |
 | Yes to a question, `0a` and `0c` only | `98 00 M 01` | mos9527 | yes, `0a`; `0c` wasn't asked |
 | Multipoint | `d8 dN 00 V`, N found by name | mos9527; the layout in both | |
-| Voice guidance (table 2) | `48 01 V` | both | |
+| Voice guidance (table 2) | `48 01 V` | both | yes |
 | Connection priority | `e8 00 V` | mos9527 | |
 | Auto power off | `28 05 V W` | W differs: mos9527 always 0, Gadgetbridge V for times, else 0 | |
 
@@ -203,12 +203,19 @@ on stderr, and doesn't put it back by itself, because it can't know what it was.
 own. Measured on the XM5, from none, with the touch panel on and after `94 00 00`: no question, `f9 04 30`, and it reads
 back the same. Not tried without `94 00 00`, nor with the touch panel off. The other values aren't on the list.
 
+**Voice guidance** (measured on the XM5, off and back), `48 01 V` in table 2, **0 = on**, for function `41` or `42` of that
+table: `earcup set voice-guidance on|off`. It is the only change in table 2, and the list has the table in it: `48 01` in
+table 1 doesn't compile. The XM5 asks nothing, announces it as `49 01 V`, without the language, and reads back `47 01 V L`.
+The language stays the same and so do all other settings; earcup compares the language too. mos9527 also describes a longer
+message with the language at the end, but doesn't send it, and neither does Gadgetbridge. An announcement with the language
+after it, which mos9527 describes too, is recognised as well. Tried without `94 00 00` only, which it doesn't need.
+
 ## 5. Steps
 
 1. **Reading and backups** (0.1). Done, except trying it on an XM6.
 2. **Changing settings**, as in section 4. Done on the XM5: the noise control mode, ambient level, focus on
-   voice, noise button, equaliser, DSEE, Speak-to-Chat, pause when removed, touch panel and the phone's own voice
-   assistant. Then the other switches, auto power off.
+   voice, noise button, equaliser, DSEE, Speak-to-Chat, pause when removed, touch panel, the phone's own voice
+   assistant and voice guidance. Then connection priority, auto power off and multipoint.
 3. **Restore** from a backup: show the differences, ask, then write only those.
 4. **KDE.** Not designed. Likely a Plasma widget that runs `earcup --json`. A daemon only if it has to follow changes
    live (the headset does send notifications while connected).

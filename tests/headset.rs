@@ -12,7 +12,7 @@ use earcup::backup::{Backup, differences, ensure, latest};
 use earcup::change::{
     Changed, ChatOption, ChatOptions, NoiseSetting, set_chat_option, set_dsee, set_levels,
     set_noise_button, set_noise_control, set_pause_when_removed, set_phone_assistant, set_preset,
-    set_speak_to_chat, set_touch_panel,
+    set_speak_to_chat, set_touch_panel, set_voice_guidance,
 };
 use earcup::frame::{ACK, Decoder, Frame};
 use earcup::readout::{Bytes, Functions, Readout, Replies, identify, read};
@@ -31,6 +31,8 @@ const GETS: [u8; 17] = [
 
 const NOISE_GET: [u8; 2] = [0x66, 0x17];
 const EQ_GET: [u8; 2] = [0x56, 0x00];
+/// In table 2.
+const GUIDANCE_GET: [u8; 2] = [0x46, 0x01];
 
 #[derive(Default)]
 struct FakeHeadset {
@@ -71,6 +73,8 @@ enum OnChange {
     AskToReconnect,
     /// Make it, and switch the mode too, as if the button was pressed meanwhile.
     MakeAndSwitchMode,
+    /// Make it, but voice guidance comes back in another language.
+    MakeInAnotherLanguage,
     /// Lose it once.
     LoseThenMake,
     /// Lose this and everything after it.
@@ -113,7 +117,7 @@ impl FakeHeadset {
         self.outbox.extend(Frame { kind, seq, payload }.encode());
     }
 
-    fn make(&mut self, change: &[u8]) {
+    fn make(&mut self, table: u8, change: &[u8]) {
         self.changed.push(change.to_vec());
         if change == [0x94, 0x00, 0] {
             self.alerts = true;
@@ -122,7 +126,7 @@ impl FakeHeadset {
         if let [0x98, 0x00, message, 1] = *change {
             let (asked, held) = self.held.take().expect("an answer needs a question");
             assert_eq!(message, asked, "an answer to another question");
-            self.apply(&held);
+            self.apply(0x0c, &held);
             return;
         }
         if let Some(on_change @ (OnChange::Ask | OnChange::AskToReconnect)) = self.changes {
@@ -136,10 +140,10 @@ impl FakeHeadset {
             self.say(0x0c, &[0x99, 0x00, message, 1]);
             return;
         }
-        self.apply(change);
+        self.apply(table, change);
     }
 
-    fn apply(&mut self, change: &[u8]) {
+    fn apply(&mut self, table: u8, change: &[u8]) {
         if self.changes == Some(OnChange::Ignore) {
             return;
         }
@@ -159,9 +163,18 @@ impl FakeHeadset {
         }
         // A setting is asked for with the command two below the one that changes it.
         let get = [change[0] - 2, change[1]];
-        let i = self.replies.iter().position(|(_, q, _)| q == &get).unwrap();
+        let mut known = self.replies.iter();
+        let i = known.position(|(kind, q, _)| *kind == table && q == &get);
+        let i = i.unwrap();
         let mut reply = change.to_vec();
         reply[0] = change[0] - 1;
+        if get == GUIDANCE_GET {
+            // The language, which the change doesn't have.
+            reply.push(self.replies[i].2[3]);
+            if self.changes == Some(OnChange::MakeInAnotherLanguage) {
+                reply[3] += 1;
+            }
+        }
         if get == EQ_GET && reply[3] > 0 {
             assert_eq!(reply[2], self.replies[i].2[2], "levels of another preset");
         } else if get == EQ_GET {
@@ -190,7 +203,11 @@ impl FakeHeadset {
         let is_levels = get == EQ_GET && change[3] > 0;
         if self.changes != Some(OnChange::MakeSilently) && !is_levels {
             reply[0] = change[0] + 1;
-            self.say(0x0c, &reply);
+            if get == GUIDANCE_GET {
+                // As measured: announced without the language.
+                reply.pop();
+            }
+            self.say(table, &reply);
         }
         // As measured: without the touch panel there is no voice assistant either.
         if change[0] == 0xd8 && change[3] == 1 {
@@ -219,34 +236,37 @@ impl Link for &mut FakeHeadset {
             let is_change = !GETS.contains(&frame.payload[0]);
             if is_change {
                 assert!(self.changes.is_some(), "not a GET: {frame:02x?}");
+                let is_guidance =
+                    frame.kind == 0x0e && matches!(frame.payload[..], [0x48, 0x01, 0..=1]);
                 assert!(
-                    frame.kind == 0x0c
-                        && matches!(
-                            frame.payload[..],
-                            [0x68, 0x17, 1, 0..=1, 0..=1, 0..=1, 0..=20]
-                                | [0x68, 0x30, 1..=4]
-                                | [0x94, 0x00, 0]
-                                | [0x98, 0x00, 0x0a | 0x0c, 1]
-                                | [0xd8, 0xd1..=0xd4, 0, 0..=1]
-                                | [0xe8, 0x01, 0..=1]
-                                | [0xf8, 0x01, 0..=1]
-                                | [0xf8, 0x04, 0x30]
-                                | [0xf8, 0x0c, 0..=1, 1]
-                                | [0xfc, 0x0c, 0..=2, 0..=3]
-                                | [0x58, 0x00, 0x00 | 0x10..=0x17 | 0xa0..=0xa2, 0]
-                                | [
-                                    0x58,
-                                    0x00,
-                                    0xa0..=0xa2,
-                                    6,
-                                    0..=20,
-                                    0..=20,
-                                    0..=20,
-                                    0..=20,
-                                    0..=20,
-                                    0..=20
-                                ]
-                        ),
+                    is_guidance
+                        || frame.kind == 0x0c
+                            && matches!(
+                                frame.payload[..],
+                                [0x68, 0x17, 1, 0..=1, 0..=1, 0..=1, 0..=20]
+                                    | [0x68, 0x30, 1..=4]
+                                    | [0x94, 0x00, 0]
+                                    | [0x98, 0x00, 0x0a | 0x0c, 1]
+                                    | [0xd8, 0xd1..=0xd4, 0, 0..=1]
+                                    | [0xe8, 0x01, 0..=1]
+                                    | [0xf8, 0x01, 0..=1]
+                                    | [0xf8, 0x04, 0x30]
+                                    | [0xf8, 0x0c, 0..=1, 1]
+                                    | [0xfc, 0x0c, 0..=2, 0..=3]
+                                    | [0x58, 0x00, 0x00 | 0x10..=0x17 | 0xa0..=0xa2, 0]
+                                    | [
+                                        0x58,
+                                        0x00,
+                                        0xa0..=0xa2,
+                                        6,
+                                        0..=20,
+                                        0..=20,
+                                        0..=20,
+                                        0..=20,
+                                        0..=20,
+                                        0..=20
+                                    ]
+                            ),
                     "not an agreed change: {frame:02x?}"
                 );
                 match self.changes {
@@ -268,7 +288,7 @@ impl Link for &mut FakeHeadset {
                 self.say(0x0c, &[0x69, 0x17, 1, 1, 1, 0, 3]);
             }
             if is_change {
-                self.make(&frame.payload);
+                self.make(frame.kind, &frame.payload);
                 continue;
             }
             let mut known = self.replies.iter();
@@ -1294,4 +1314,78 @@ fn the_touch_panel_needs_a_known_state_and_has_to_stick() {
     let error = format!("{:#}", switch_touch(&mut headset, false).unwrap_err());
     let expected = "touch panel: the headset didn't keep the change: asked for off, but it has on";
     assert_eq!(error, expected);
+}
+
+fn switch_guidance(headset: &mut FakeHeadset, on: bool) -> anyhow::Result<Changed<bool>> {
+    connected(headset, |session, functions| {
+        set_voice_guidance(session, functions, on)
+    })
+}
+
+#[test]
+fn switches_voice_guidance_off_and_on() {
+    let before = read_from(&mut FakeHeadset::new(XM5)).unwrap();
+    for on_change in [OnChange::Make, OnChange::MakeSilently] {
+        for chatty in [false, true] {
+            let mut headset = FakeHeadset::new(XM5);
+            (headset.changes, headset.chatty) = (Some(on_change), chatty);
+            let changed = switch_guidance(&mut headset, false).unwrap();
+            assert_eq!((changed.before, changed.after), (true, false));
+            assert_eq!(headset.changed, [unhex("48 01 01")]);
+            assert_eq!(headset.acks, headset.sent, "every message gets one ACK");
+
+            headset.expected = 0;
+            let after = read_from(&mut headset).unwrap();
+            let expected = (
+                "Voice guidance".to_owned(),
+                "on".to_owned(),
+                "off".to_owned(),
+            );
+            assert_eq!(differences(&before.replies, &after.replies), [expected]);
+
+            switch_guidance(&mut headset, true).unwrap();
+            assert_eq!(headset.changed[1..], [unhex("48 01 00")]);
+            headset.expected = 0;
+            let after = read_from(&mut headset).unwrap();
+            assert_eq!(differences(&before.replies, &after.replies), []);
+        }
+    }
+}
+
+/// The fake fails the test if any change is sent here.
+#[test]
+fn voice_guidance_is_not_sent_without_need_or_knowledge() {
+    let changed = switch_guidance(&mut FakeHeadset::new(XM5), true).unwrap();
+    assert_eq!((changed.before, changed.after), (true, true));
+
+    for reply in ["47 01 02 01", "47 01 00"] {
+        let mut odd = FakeHeadset::new(XM5).with(&GUIDANCE_GET, Some(&unhex(reply)));
+        let error = switch_guidance(&mut odd, false).unwrap_err().to_string();
+        assert!(error.starts_with("nothing changed: "), "{error}");
+        assert!(error.contains(reply), "{error}");
+    }
+
+    // The function has to be in table 2: here 41 is in table 1 only.
+    let recording = XM5.replace(" 41 25 50 ff ", " 15 25 50 ff ");
+    let recording = recording.replace(" e2 0f ", " 41 0f ");
+    let error = switch_guidance(&mut FakeHeadset::new(&recording), false).unwrap_err();
+    assert!(error.to_string().contains("can't change"), "{error}");
+}
+
+#[test]
+fn voice_guidance_that_did_not_stick_or_changed_language_is_an_error() {
+    for (on_change, has) in [
+        (OnChange::Ignore, "on (language 01)"),
+        (OnChange::MakeInAnotherLanguage, "off (language 02)"),
+    ] {
+        let mut headset = FakeHeadset::new(XM5);
+        headset.changes = Some(on_change);
+        let error = switch_guidance(&mut headset, false)
+            .unwrap_err()
+            .to_string();
+        let expected = format!(
+            "the headset didn't keep the change: asked for off (language 01), but it has {has}"
+        );
+        assert_eq!(error, expected);
+    }
 }

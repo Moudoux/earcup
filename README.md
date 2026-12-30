@@ -29,8 +29,8 @@ later what changed.
 
 It can also change the noise control (the mode, the ambient sound level, focus on voice and what the button does), the
 equaliser (the preset, and the levels of Manual and Custom), DSEE, Speak-to-Chat, pausing when you take them off, the
-touch panel and, in part, the voice assistant. The other settings are read-only for now; changing them comes one at a
-time.
+touch panel, voice guidance and, in part, the voice assistant. The other settings are read-only for now; changing them
+comes one at a time.
 
 ```console
 $ earcup
@@ -81,6 +81,7 @@ Pair and connect the headphones as usual, then:
 | `earcup set pause-when-removed on\|off` | Pauses the music when you take the headphones off |
 | `earcup set touch-panel on\|off` | Switches the touch controls on the ear cup. Switching them off also sets the voice assistant to none, and switching them on doesn't bring it back |
 | `earcup set voice-assistant phone` | Makes the headphones start the phone's own voice assistant |
+| `earcup set voice-guidance on\|off` | Switches the spoken messages |
 | `earcup features` | Lists the functions the headphones say they have |
 
 | Option | What it does |

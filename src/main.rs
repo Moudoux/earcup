@@ -109,6 +109,8 @@ enum Setting {
     TouchPanel { state: Switch },
     /// Which voice assistant the headphones start
     VoiceAssistant { assistant: Assistant },
+    /// The spoken messages
+    VoiceGuidance { state: Switch },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -336,6 +338,11 @@ fn run(cli: &Cli) -> Result<(String, ExitCode)> {
                 } => {
                     let changed = change::set_phone_assistant(&mut session, functions)?;
                     ("voice_assistant", "Voice assistant", values(changed)?)
+                }
+                Setting::VoiceGuidance { state } => {
+                    let on = matches!(state, Switch::On);
+                    let changed = change::set_voice_guidance(&mut session, functions, on)?;
+                    ("voice_guidance", "Voice guidance", values(changed)?)
                 }
             };
             let (old, new) = (changed.before, changed.after);
