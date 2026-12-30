@@ -154,6 +154,13 @@ pub const PAUSE_WHEN_REMOVED: Item = Item::setting(
     Query::new(Table::One, 0xf6, 0x01),
 );
 
+/// Which voice assistant the headphones start.
+pub const VOICE_ASSISTANT: Item = Item::setting(
+    "voice_assistant",
+    &[0xf4],
+    Query::new(Table::One, 0xf6, 0x04),
+);
+
 /// The "general settings": the question for the name of each, and for its value. Which number is
 /// which setting differs between models, so go by the name.
 pub const GENERAL: [(Item, Item); 4] = [
@@ -248,7 +255,7 @@ pub const ITEMS: &[Item] = {
         PAUSE_WHEN_REMOVED,
         Item::setting("auto_power_off", &[0x25], Query::new(One, 0x26, 0x05)),
         Item::setting("auto_power_off", &[0x24], Query::new(One, 0x26, 0x04)).unless(&[0x25]),
-        Item::setting("voice_assistant", &[0xf4], Query::new(One, 0xf6, 0x04)),
+        VOICE_ASSISTANT,
         Item::setting("quick_access", &[0xfd], Query::new(One, 0xf6, 0x0d)),
         GENERAL[0].0,
         GENERAL[0].1,

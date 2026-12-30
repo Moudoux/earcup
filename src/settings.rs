@@ -572,7 +572,7 @@ fn auto_power_off(byte: u8) -> Option<&'static str> {
     })
 }
 
-fn voice_assistant(byte: u8) -> Option<&'static str> {
+pub(crate) fn voice_assistant(byte: u8) -> Option<&'static str> {
     Some(match byte {
         0x30 => "the phone's own",
         0x31 => "Google Assistant",

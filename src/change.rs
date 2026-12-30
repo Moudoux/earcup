@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::query::{
     DSEE, EQ, EQ_BANDS, EQ_CAPABILITY, GENERAL, Item, NOISE_BUTTON, NOISE_CONTROL,
-    PAUSE_WHEN_REMOVED, SPEAK_TO_CHAT, SPEAK_TO_CHAT_CONFIG, Table,
+    PAUSE_WHEN_REMOVED, SPEAK_TO_CHAT, SPEAK_TO_CHAT_CONFIG, Table, VOICE_ASSISTANT,
 };
 use crate::readout::{Functions, to_hex};
 use crate::session::{Alert, Link, Session};
@@ -30,6 +30,7 @@ const fn is_allowed(command: u8, subject: u8) -> bool {
             | (0xd8, 0xd1..=0xd4) // general settings, for the touch panel only
             | (0xe8, 0x01) // DSEE
             | (0xf8, 0x01) // pause when removed
+            | (0xf8, 0x04) // voice assistant, the phone's own only
             | (0xf8, 0x0c) // Speak-to-Chat
             | (0xfc, 0x0c) // its options
     )
@@ -105,6 +106,11 @@ impl Change {
     /// 0 is on.
     fn pause_when_removed(on: bool) -> Self {
         Self::new::<0xf8, 0x01>(&[u8::from(!on)])
+    }
+
+    /// Makes the phone's own voice assistant the one that the headphones start.
+    fn phone_assistant() -> Self {
+        Self::new::<0xf8, 0x04>(&[0x30])
     }
 
     /// Tells the headset that it can ask before it makes a change. 0 is on. Not a setting, but
@@ -482,11 +488,14 @@ const ALERTS: u8 = 0x90;
 /// Switches the touch panel on or off, and reads it back.
 ///
 /// It is found by the name the headset gives it: on the WH-1000XM5 the next number is multipoint.
+///
+/// Also returns the voice assistant before and after, if the headset has one: switching the panel
+/// off sets it to none, and switching it on doesn't bring it back.
 pub fn set_touch_panel<L: Link>(
     session: &mut Session<L>,
     functions: &Functions,
     on: bool,
-) -> Result<Changed<bool>> {
+) -> Result<(Changed<bool>, Changed<Option<&'static str>>)> {
     let whole = |reply: &[u8]| Some(reply.to_vec());
     for (name, value) in &GENERAL {
         if !name.applies(functions.of(Table::One)) {
@@ -500,21 +509,56 @@ pub fn set_touch_panel<L: Link>(
         let change = Change::general(subject, on).context("not a general setting")?;
         let decode = |reply: &[u8]| decode_general(subject, reply);
         let before = current(session, functions, value, decode)?;
+        let assistant = assistant(session, functions);
         let wanted = OnOff(on);
         let changed = if wanted == before {
             let after = before;
             Changed { before, after }
         } else {
-            if functions.of(Table::One).contains(&ALERTS) {
-                let sent = session.change(&Change::alerts());
-                sent.context("the touch panel hasn't changed")?;
-            }
+            allow_questions(session, functions)?;
             let made = make(session, value, decode, &change, before, wanted);
             made.context("touch panel")?
         };
-        return Ok(changed.map(|state| state.0));
+        let assistant = Changed {
+            before: assistant,
+            after: self::assistant(session, functions),
+        };
+        return Ok((changed.map(|state| state.0), assistant));
     }
     bail!("nothing changed: the headset has no setting for a touch panel")
+}
+
+/// The voice assistant, or `None` if the headset has none to choose or it isn't known.
+fn assistant<L: Link>(session: &mut Session<L>, functions: &Functions) -> Option<&'static str> {
+    current(session, functions, &VOICE_ASSISTANT, decode_assistant).ok()
+}
+
+/// Makes the phone's own voice assistant the one that the headphones start, and reads it back.
+///
+/// Switching the touch panel off sets it to none, and switching that on doesn't bring it back.
+pub fn set_phone_assistant<L: Link>(
+    session: &mut Session<L>,
+    functions: &Functions,
+) -> Result<Changed<&'static str>> {
+    let item = &VOICE_ASSISTANT;
+    let before = current(session, functions, item, decode_assistant)?;
+    let change = Change::phone_assistant();
+    let wanted = settings::voice_assistant(change.payload()[2]).context("no such assistant")?;
+    if wanted == before {
+        let after = before;
+        return Ok(Changed { before, after });
+    }
+    allow_questions(session, functions)?;
+    make(session, item, decode_assistant, &change, before, wanted)
+}
+
+/// Tells the headset that it can ask before it makes a change, if it knows how to.
+fn allow_questions<L: Link>(session: &mut Session<L>, functions: &Functions) -> Result<()> {
+    if functions.of(Table::One).contains(&ALERTS) {
+        let sent = session.change(&Change::alerts());
+        sent.context("nothing changed")?;
+    }
+    Ok(())
 }
 
 /// Makes a change that switches something on or off, unless it already is.
@@ -637,6 +681,14 @@ fn decode_pause(reply: &[u8]) -> Option<OnOff> {
     }
 }
 
+/// The reply to [`VOICE_ASSISTANT`], likewise.
+fn decode_assistant(reply: &[u8]) -> Option<&'static str> {
+    match *reply {
+        [0xf7, 0x04, value] => settings::voice_assistant(value),
+        _ => None,
+    }
+}
+
 /// The reply about a general setting that is a switch, likewise.
 fn decode_general(subject: u8, reply: &[u8]) -> Option<OnOff> {
     match *reply {
@@ -676,6 +728,7 @@ mod tests {
                     (0xd8, 0xd4),
                     (0xe8, 0x01),
                     (0xf8, 0x01),
+                    (0xf8, 0x04),
                     (0xf8, 0x0c),
                     (0xfc, 0x0c),
                 ];
@@ -843,6 +896,7 @@ mod tests {
                     (Change::pause_when_removed(false), None),
                     (Change::preset(Preset(0xa0)), None),
                     (Change::alerts(), None),
+                    (Change::phone_assistant(), None),
                 ] {
                     let answer = change.answer_to(alert);
                     if kind == 1 && expected == Some(message) {
@@ -853,6 +907,18 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_phone_assistant_message_reads_back_the_same() {
+        let change = Change::phone_assistant();
+        assert_eq!(change.payload(), [0xf8, 0x04, 0x30]);
+        assert!(change.is_announced_by(0x0c, &[0xf9, 0x04, 0x30]));
+        let read = |value| decode_assistant(&[0xf7, 0x04, value]);
+        assert_eq!(read(0x30), Some("the phone's own"));
+        assert_eq!(read(0xff), Some("none"));
+        assert_eq!(read(0x77), None);
+        assert_eq!(decode_assistant(&[0xf7, 0x04, 0x30, 0]), None);
     }
 
     #[test]

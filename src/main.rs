@@ -107,6 +107,14 @@ enum Setting {
     PauseWhenRemoved { state: Switch },
     /// The touch controls on the ear cup
     TouchPanel { state: Switch },
+    /// Which voice assistant the headphones start
+    VoiceAssistant { assistant: Assistant },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Assistant {
+    /// The phone's own
+    Phone,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -316,8 +324,18 @@ fn run(cli: &Cli) -> Result<(String, ExitCode)> {
                 }
                 Setting::TouchPanel { state } => {
                     let on = matches!(state, Switch::On);
-                    let changed = change::set_touch_panel(&mut session, functions, on)?;
+                    let (changed, assistant) =
+                        change::set_touch_panel(&mut session, functions, on)?;
+                    if let Some(notice) = assistant_notice(on, &assistant) {
+                        eprintln!("earcup: {notice}");
+                    }
                     ("touch_panel", "Touch panel", values(changed)?)
+                }
+                Setting::VoiceAssistant {
+                    assistant: Assistant::Phone,
+                } => {
+                    let changed = change::set_phone_assistant(&mut session, functions)?;
+                    ("voice_assistant", "Voice assistant", values(changed)?)
                 }
             };
             let (old, new) = (changed.before, changed.after);
@@ -329,6 +347,26 @@ fn run(cli: &Cli) -> Result<(String, ExitCode)> {
         }
     };
     Ok((text, code))
+}
+
+/// What to say about the voice assistant after switching the touch panel, which it needs.
+fn assistant_notice(panel_on: bool, assistant: &Changed<Option<&str>>) -> Option<String> {
+    let (before, after) = (assistant.before?, assistant.after?);
+    let hint = "`earcup set voice-assistant phone` brings back the phone's own";
+    if before != after {
+        let when = if panel_on {
+            ""
+        } else {
+            ", once the touch panel is on again"
+        };
+        Some(format!(
+            "this also changed the voice assistant: {before} -> {after}. {hint}{when}"
+        ))
+    } else if panel_on && after == "none" {
+        Some(format!("the voice assistant is none. {hint}"))
+    } else {
+        None
+    }
 }
 
 fn change_line(label: &str, old: &str, new: &str) -> String {
@@ -410,4 +448,23 @@ fn table(rows: &[(String, String)]) -> String {
     let width = rows.iter().map(|(label, _)| label.len()).max().unwrap_or(0);
     let line = |(label, value): &(String, String)| format!("{label:width$}  {value}\n");
     rows.iter().map(line).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_voice_assistant_is_mentioned_when_it_matters() {
+        let notice = |on, before, after| assistant_notice(on, &Changed { before, after });
+        let (own, none) = (Some("the phone's own"), Some("none"));
+        let off = notice(false, own, none).unwrap();
+        assert!(off.contains("the phone's own -> none"), "{off}");
+        assert!(off.contains("once the touch panel is on"), "{off}");
+        let on = notice(true, none, none).unwrap();
+        assert!(on.starts_with("the voice assistant is none"), "{on}");
+        for (on, before, after) in [(true, own, own), (false, none, none), (false, None, None)] {
+            assert_eq!(notice(on, before, after), None);
+        }
+    }
 }

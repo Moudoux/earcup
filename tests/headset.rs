@@ -11,8 +11,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use earcup::backup::{Backup, differences, ensure, latest};
 use earcup::change::{
     Changed, ChatOption, ChatOptions, NoiseSetting, set_chat_option, set_dsee, set_levels,
-    set_noise_button, set_noise_control, set_pause_when_removed, set_preset, set_speak_to_chat,
-    set_touch_panel,
+    set_noise_button, set_noise_control, set_pause_when_removed, set_phone_assistant, set_preset,
+    set_speak_to_chat, set_touch_panel,
 };
 use earcup::frame::{ACK, Decoder, Frame};
 use earcup::readout::{Bytes, Functions, Readout, Replies, identify, read};
@@ -192,6 +192,13 @@ impl FakeHeadset {
             reply[0] = change[0] + 1;
             self.say(0x0c, &reply);
         }
+        // As measured: without the touch panel there is no voice assistant either.
+        if change[0] == 0xd8 && change[3] == 1 {
+            let mut known = self.replies.iter_mut();
+            let (_, _, reply) = known.find(|(_, q, _)| q == &[0xf6, 0x04]).unwrap();
+            *reply = vec![0xf7, 0x04, 0xff];
+            self.say(0x0c, &[0xf9, 0x04, 0xff]);
+        }
     }
 
     fn say(&mut self, kind: u8, payload: &[u8]) {
@@ -223,6 +230,7 @@ impl Link for &mut FakeHeadset {
                                 | [0xd8, 0xd1..=0xd4, 0, 0..=1]
                                 | [0xe8, 0x01, 0..=1]
                                 | [0xf8, 0x01, 0..=1]
+                                | [0xf8, 0x04, 0x30]
                                 | [0xf8, 0x0c, 0..=1, 1]
                                 | [0xfc, 0x0c, 0..=2, 0..=3]
                                 | [0x58, 0x00, 0x00 | 0x10..=0x17 | 0xa0..=0xa2, 0]
@@ -1147,9 +1155,17 @@ fn pause_when_removed_needs_a_known_state_and_has_to_stick() {
 }
 
 fn switch_touch(headset: &mut FakeHeadset, on: bool) -> anyhow::Result<Changed<bool>> {
-    connected(headset, |session, functions| {
+    let changed = connected(headset, |session, functions| {
         set_touch_panel(session, functions, on)
-    })
+    });
+    let (panel, assistant) = changed?;
+    if panel.before && !panel.after {
+        let expected = (Some("the phone's own"), Some("none"));
+        assert_eq!((assistant.before, assistant.after), expected);
+    } else {
+        assert_eq!(assistant.before, assistant.after);
+    }
+    Ok(panel)
 }
 
 /// The fake also fails the test if the number isn't the touch panel's.
@@ -1167,14 +1183,18 @@ fn switches_the_touch_panel_whichever_number_it_has() {
             assert_eq!((changed.before, changed.after), (true, false));
             headset.expected = 0;
             let after = read_from(&mut headset).unwrap();
-            let expected = ["Touch panel", "on", "off"].map(str::to_owned);
-            assert_eq!(
-                differences(&before.replies, &after.replies),
-                [expected.into()]
-            );
+            let expected = [
+                ["Touch panel", "on", "off"],
+                ["Voice assistant", "the phone's own", "none"],
+            ];
+            let expected = expected.map(|row| row.map(str::to_owned).into());
+            assert_eq!(differences(&before.replies, &after.replies), expected);
 
             switch_touch(&mut headset, true).unwrap();
-            let sent = ["94 00 00", sent[0], "94 00 00", sent[1]];
+            let changed = connected(&mut headset, set_phone_assistant).unwrap();
+            assert_eq!((changed.before, changed.after), ("none", "the phone's own"));
+            let [off, on] = sent;
+            let sent = ["94 00 00", off, "94 00 00", on, "94 00 00", "f8 04 30"];
             assert_eq!(headset.changed, sent.map(unhex));
             headset.expected = 0;
             let after = read_from(&mut headset).unwrap();
@@ -1204,10 +1224,31 @@ fn a_question_about_the_touch_panel_gets_a_yes() {
         ];
         assert_eq!(headset.changed, sent.map(unhex));
         assert_eq!(headset.acks, headset.sent, "every message gets one ACK");
+        headset.changes = Some(OnChange::Make);
+        connected(&mut headset, set_phone_assistant).unwrap();
         headset.expected = 0;
         let after = read_from(&mut headset).unwrap();
         assert_eq!(differences(&before.replies, &after.replies), []);
     }
+}
+
+/// The fake fails the test if any change is sent in the first three.
+#[test]
+fn the_voice_assistant_needs_a_known_state_and_has_to_stick() {
+    let changed = connected(&mut FakeHeadset::new(XM5), set_phone_assistant).unwrap();
+    assert_eq!(changed.before, changed.after);
+    let with = |reply| FakeHeadset::new(XM5).with(&[0xf6, 0x04], Some(&unhex(reply)));
+    let error = connected(&mut with("f7 04 77"), set_phone_assistant).unwrap_err();
+    assert!(error.to_string().contains("f7 04 77"), "{error}");
+    let recording = XM5.replace(" f4 14 ", " 15 14 ");
+    let error = connected(&mut FakeHeadset::new(&recording), set_phone_assistant).unwrap_err();
+    assert!(error.to_string().contains("can't change"), "{error}");
+
+    let mut headset = with("f7 04 ff");
+    headset.changes = Some(OnChange::Ignore);
+    let error = connected(&mut headset, set_phone_assistant).unwrap_err();
+    let expected = "the headset didn't keep the change: asked for the phone's own, but it has none";
+    assert_eq!(error.to_string(), expected);
 }
 
 #[test]

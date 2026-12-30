@@ -97,15 +97,16 @@ marked yes have been sent to an XM5 and stuck. Sources: mos9527 (`HeadphonesV2.c
 | Speak-to-Chat, its options | `f8 0c V 01`, `fc 0c S T` | both | yes |
 | Pause when removed | `f8 01 V` | both | yes |
 | Touch panel | `d8 dN 00 V`, N found by name | mos9527; the layout in both | yes, but it changes the voice assistant too |
-| Asking before a change, for the touch panel only | `94 00 00` | mos9527 | yes |
+| Voice assistant, the phone's own only | `f8 04 30` | mos9527 | yes |
+| Asking before a change, for the touch panel and voice assistant | `94 00 00` | mos9527 | yes |
 | Yes to a question, `0a` and `0c` only | `98 00 M 01` | mos9527 | yes, `0a`; `0c` wasn't asked |
 | Multipoint | `d8 dN 00 V`, N found by name | mos9527; the layout in both | |
 | Voice guidance (table 2) | `48 01 V` | both | |
 | Connection priority | `e8 00 V` | mos9527 | |
 | Auto power off | `28 05 V W` | W differs: mos9527 always 0, Gadgetbridge V for times, else 0 | |
 
-**Never:** factory reset, firmware, power off, pairing, playback. **Left out:** quick access (values unknown) and the voice
-assistant; a restore says that it skips them.
+**Never:** factory reset, firmware, power off, pairing, playback. **Left out:** quick access (values unknown) and voice
+assistants other than the phone's own; a restore says that it skips them.
 
 **How a change is made.** Read the setting, send it back with one value changed, wait for the ACK and up to 2 s for the
 headset to announce it (command + 1, the same values), read again and compare every field. If it differs, that is an
@@ -170,10 +171,11 @@ its listening modes). earcup doesn't ask; reading back is what counts.
 pause-when-removed on|off`. Another one that shares `f8` with the factory reset; only the pair `f8 01` is on the list.
 The XM5 announces it as `f9 01 V` and reads back the same. Auto power off when taken off doesn't change with it.
 
-**Touch panel** (measured on the XM5, off and back, with a side effect: see below), `d8 dN 00 V`, **0 = on**: `earcup set touch-panel on|off`. The 0 before the value is
-the type, a switch. earcup asks for the names (`d0 dN 01`) and takes the number called `TOUCH_PANEL_SETTING`. All of
-`d8 d1` to `d8 d4` are on the list, but nothing else than that name is looked for. Sent on its own, the XM5 refuses it: it
-acknowledges `d8 d1 00 01`, announces the old value (`d9 d1 00 00`) and keeps it (measured). It wants to ask first, see Alerts.
+**Touch panel** (measured on the XM5, off and back, with a side effect: see below), `d8 dN 00 V`, **0 = on**:
+`earcup set touch-panel on|off`. The 0 before the value is the type, a switch. earcup asks for the names (`d0 dN 01`) and
+takes the number called `TOUCH_PANEL_SETTING`. All of `d8 d1` to `d8 d4` are on the list, but nothing else than that name
+is looked for. Sent on its own, the XM5 refuses to switch it off: it acknowledges `d8 d1 00 01`, announces the old value
+(`d9 d1 00 00`) and keeps it (measured). It wants to ask first, see Alerts.
 
 **Alerts.** A headset with function `90` (the XM5 has it) can hold a change back and ask first.
 
@@ -194,14 +196,19 @@ only `d9 d1 00 00`. Whether `94 00 00` lasts longer than the connection isn't kn
 
 **The touch panel takes the voice assistant with it** (measured on the XM5). Switching the panel off also sets the voice
 assistant to none: `f9 04 ff` right after the announcement, and `f7 04 ff` from then on. Switching the panel on doesn't
-bring it back (it was `30`, the phone's own). That is probably what the question warns of. mos9527 sets it with `f8 04 V`,
-which isn't on the list. So `earcup set touch-panel` isn't finished: it has to say so, and to be able to undo it.
+bring it back (it was `30`, the phone's own). That is probably what the question warns of. `earcup set touch-panel` says so
+on stderr, and doesn't put it back by itself, because it can't know what it was.
+
+**Voice assistant,** `f8 04 V`, for function `f4`: `earcup set voice-assistant phone`, which only sends `30`, the phone's
+own. Measured on the XM5, from none, with the touch panel on and after `94 00 00`: no question, `f9 04 30`, and it reads
+back the same. Not tried without `94 00 00`, nor with the touch panel off. The other values aren't on the list.
 
 ## 5. Steps
 
 1. **Reading and backups** (0.1). Done, except trying it on an XM6.
 2. **Changing settings**, as in section 4. Done on the XM5: the noise control mode, ambient level, focus on
-   voice, noise button, equaliser, DSEE, Speak-to-Chat and pause when removed. Then the other switches, auto power off.
+   voice, noise button, equaliser, DSEE, Speak-to-Chat, pause when removed, touch panel and the phone's own voice
+   assistant. Then the other switches, auto power off.
 3. **Restore** from a backup: show the differences, ask, then write only those.
 4. **KDE.** Not designed. Likely a Plasma widget that runs `earcup --json`. A daemon only if it has to follow changes
    live (the headset does send notifications while connected).
