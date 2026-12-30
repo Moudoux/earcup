@@ -7,5 +7,6 @@ pub mod frame;
 pub mod functions;
 pub mod query;
 pub mod readout;
+pub mod restore;
 pub mod session;
 pub mod settings;

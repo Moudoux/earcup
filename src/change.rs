@@ -277,7 +277,7 @@ pub enum NoiseSetting {
 
 /// A setting that is on or off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct OnOff(bool);
+pub(crate) struct OnOff(pub(crate) bool);
 
 impl Display for OnOff {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -311,9 +311,9 @@ pub enum ChatOption {
 
 /// Voice guidance, with the number of its language, which a change has to leave alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct VoiceGuidance {
-    on: bool,
-    language: u8,
+pub(crate) struct VoiceGuidance {
+    pub(crate) on: bool,
+    pub(crate) language: u8,
 }
 
 impl Display for VoiceGuidance {
@@ -348,7 +348,7 @@ pub fn set_noise_control<L: Link>(
     functions: &Functions,
     setting: NoiseSetting,
 ) -> Result<Changed<NoiseControl>> {
-    let before = current(session, functions, &NOISE_CONTROL, decode)?;
+    let before = current(session, functions, &NOISE_CONTROL, decode_noise_control)?;
 
     let mut wanted = before;
     let only_in_ambient = match setting {
@@ -381,7 +381,44 @@ pub fn set_noise_control<L: Link>(
         let level = wanted.ambient_level;
         format!("nothing changed: the headset has {level} as the ambient level, not 1 to 20")
     })?;
-    make(session, &NOISE_CONTROL, decode, &change, before, wanted)
+    make(
+        session,
+        &NOISE_CONTROL,
+        decode_noise_control,
+        &change,
+        before,
+        wanted,
+    )
+}
+
+/// Puts all noise control settings back. The level and focus on voice can only be set in ambient
+/// sound mode, so this goes through that mode if they differ.
+pub(crate) fn restore_noise_control<L: Link>(
+    session: &mut Session<L>,
+    functions: &Functions,
+    wanted: &NoiseControl,
+) -> Result<()> {
+    let now = current(session, functions, &NOISE_CONTROL, decode_noise_control)?;
+    let mut set = |setting| set_noise_control(session, functions, setting);
+    let same =
+        now.ambient_level == wanted.ambient_level && now.focus_on_voice == wanted.focus_on_voice;
+    let values = if same {
+        Ok(())
+    } else {
+        (|| {
+            let level = wanted.ambient_level;
+            if !(1..=20).contains(&level) {
+                bail!("the backup has {level} as the ambient level, not 1 to 20");
+            }
+            set(NoiseSetting::Mode(NoiseMode::Ambient))?;
+            set(NoiseSetting::AmbientLevel(AmbientLevel(level)))?;
+            set(NoiseSetting::FocusOnVoice(wanted.focus_on_voice))?;
+            Ok(())
+        })()
+    };
+    // Also if that failed, so that the headphones don't stay in ambient sound mode.
+    let mode = set(NoiseSetting::Mode(wanted.mode));
+    values.and(mode.map(|_| ()))
 }
 
 /// Changes which modes the headset's button goes through, and reads it back.
@@ -514,6 +551,16 @@ pub fn set_connection_priority<L: Link>(
         return Ok(Changed { before, after });
     }
     make(session, item, decode_priority, &change, before, wanted)
+}
+
+/// Reads whether this comes first.
+pub(crate) fn has_priority<L: Link>(
+    session: &mut Session<L>,
+    functions: &Functions,
+    priority: Priority,
+) -> Result<bool> {
+    let now = current(session, functions, &CONNECTION_PRIORITY, decode_priority)?;
+    Ok(settings::connection_priority(priority as u8) == Some(now))
 }
 
 /// Switches Speak-to-Chat on or off, and reads it back.
@@ -847,7 +894,7 @@ fn make<L: Link, T: PartialEq + Display>(
 }
 
 /// The reply to [`NOISE_CONTROL`], if it is exactly what earcup knows.
-fn decode(reply: &[u8]) -> Option<NoiseControl> {
+pub(crate) fn decode_noise_control(reply: &[u8]) -> Option<NoiseControl> {
     let known = reply.starts_with(&[0x67, 0x17]) && reply.len() == 7;
     settings::noise_control(reply).filter(|_| known)
 }
@@ -861,7 +908,7 @@ fn decode_button(reply: &[u8]) -> Option<NoiseButton> {
 }
 
 /// The preset in the reply to [`EQ`], likewise.
-fn decode_preset(reply: &[u8]) -> Option<Preset> {
+pub(crate) fn decode_preset(reply: &[u8]) -> Option<Preset> {
     match *reply {
         [0x57, 0x00, id, count, ref levels @ ..] if levels.len() == usize::from(count) => {
             Some(Preset(id)).filter(|preset| preset.name().is_some())
@@ -871,7 +918,7 @@ fn decode_preset(reply: &[u8]) -> Option<Preset> {
 }
 
 /// The reply to [`DSEE`], likewise. 1 is on, unlike in most replies.
-fn decode_dsee(reply: &[u8]) -> Option<OnOff> {
+pub(crate) fn decode_dsee(reply: &[u8]) -> Option<OnOff> {
     match *reply {
         [0xe7, 0x01, value] => settings::on_is_one(value).map(OnOff),
         _ => None,
@@ -879,7 +926,7 @@ fn decode_dsee(reply: &[u8]) -> Option<OnOff> {
 }
 
 /// The reply to [`CONNECTION_PRIORITY`], likewise.
-fn decode_priority(reply: &[u8]) -> Option<&'static str> {
+pub(crate) fn decode_priority(reply: &[u8]) -> Option<&'static str> {
     match *reply {
         [0xe7, 0x00, value] => settings::connection_priority(value),
         _ => None,
@@ -887,7 +934,7 @@ fn decode_priority(reply: &[u8]) -> Option<&'static str> {
 }
 
 /// The reply to [`SPEAK_TO_CHAT`], likewise. The last value is the preview mode.
-fn decode_speak_to_chat(reply: &[u8]) -> Option<OnOff> {
+pub(crate) fn decode_speak_to_chat(reply: &[u8]) -> Option<OnOff> {
     match *reply {
         [0xf7, 0x0c, value, 0..=1] => settings::on_is_zero(value).map(OnOff),
         _ => None,
@@ -895,7 +942,7 @@ fn decode_speak_to_chat(reply: &[u8]) -> Option<OnOff> {
 }
 
 /// The reply to [`PAUSE_WHEN_REMOVED`], likewise.
-fn decode_pause(reply: &[u8]) -> Option<OnOff> {
+pub(crate) fn decode_pause(reply: &[u8]) -> Option<OnOff> {
     match *reply {
         [0xf7, 0x01, value] => settings::on_is_zero(value).map(OnOff),
         _ => None,
@@ -904,7 +951,7 @@ fn decode_pause(reply: &[u8]) -> Option<OnOff> {
 
 /// The reply to [`AUTO_POWER_OFF`], likewise. Another time picked last than 0 hasn't been seen,
 /// and a change would lose it.
-fn decode_power_off(reply: &[u8]) -> Option<&'static str> {
+pub(crate) fn decode_power_off(reply: &[u8]) -> Option<&'static str> {
     match *reply {
         [0x27, 0x05, value, 0] => settings::auto_power_off(value),
         _ => None,
@@ -922,7 +969,7 @@ fn decode_power_off_options(reply: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// The reply to [`VOICE_ASSISTANT`], likewise.
-fn decode_assistant(reply: &[u8]) -> Option<&'static str> {
+pub(crate) fn decode_assistant(reply: &[u8]) -> Option<&'static str> {
     match *reply {
         [0xf7, 0x04, value] => settings::voice_assistant(value),
         _ => None,
@@ -930,7 +977,7 @@ fn decode_assistant(reply: &[u8]) -> Option<&'static str> {
 }
 
 /// The reply to [`VOICE_GUIDANCE`], likewise.
-fn decode_guidance(reply: &[u8]) -> Option<VoiceGuidance> {
+pub(crate) fn decode_guidance(reply: &[u8]) -> Option<VoiceGuidance> {
     match *reply {
         [0x47, 0x01, value, language] => Some(VoiceGuidance {
             on: settings::on_is_zero(value)?,
@@ -949,7 +996,7 @@ fn decode_general(subject: u8, reply: &[u8]) -> Option<OnOff> {
 }
 
 /// The reply to [`SPEAK_TO_CHAT_CONFIG`], likewise.
-fn decode_chat_options(reply: &[u8]) -> Option<ChatOptions> {
+pub(crate) fn decode_chat_options(reply: &[u8]) -> Option<ChatOptions> {
     match *reply {
         [0xfb, 0x0c, sensitivity, timeout] => Some(ChatOptions {
             sensitivity: settings::sensitivity(sensitivity)?,
@@ -1373,7 +1420,7 @@ mod tests {
             &[0x67, 0x19, 1, 1, 0, 0, 20, 0, 0],
             &[],
         ] {
-            assert_eq!(decode(unknown), None, "{unknown:02x?}");
+            assert_eq!(decode_noise_control(unknown), None, "{unknown:02x?}");
         }
     }
 }

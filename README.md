@@ -68,6 +68,7 @@ Pair and connect the headphones as usual, then:
 | `earcup` or `earcup status` | Shows the settings, the battery level and the codec |
 | `earcup backup [FILE]` | Saves the settings to a new file |
 | `earcup diff [FILE]` | Compares the settings with a backup, by default the newest |
+| `earcup restore [FILE]` | Puts the settings back as they are in a backup, by default the newest. Shows what differs and asks first; `--yes` doesn't ask |
 | `earcup set noise-control MODE` | Switches to `cancelling`, `ambient` or `off` |
 | `earcup set ambient-level LEVEL` | Changes the ambient sound level, 1 to 20. Only in ambient sound mode |
 | `earcup set noise-button MODE MODE [MODE]` | Picks the modes the headphones' button goes through, such as `cancelling ambient` |
@@ -94,7 +95,7 @@ Pair and connect the headphones as usual, then:
 | `--trace` | Prints every message to and from the headphones on stderr |
 
 It needs no root, no daemon and no configuration. `earcup diff` exits with 0 if nothing changed and 1 if something did;
-errors exit with 2.
+`earcup restore` with 0 if all is as in the backup afterwards and 1 if something still differs. Errors exit with 2.
 
 ## Headphones
 
@@ -111,7 +112,7 @@ too. Values it doesn't understand are shown as bytes. If you try another model, 
 ## Backups
 
 `earcup backup` writes a JSON file to `~/.local/state/earcup/backups`, or wherever you say. It holds the settings in
-readable form, and the headphones' own replies, which are what a restore will need. It never replaces a file, and it
+readable form, and the headphones' own replies, which are what a restore uses. It never replaces a file, and it
 makes no backup at all if the headphones leave a question unanswered.
 
 What a backup doesn't have:
@@ -121,7 +122,10 @@ What a backup doesn't have:
   for Custom 2. Name the file: in the usual folder it would become the newest backup, which `earcup diff` compares with.
 - Function settings earcup doesn't read yet, such as the list of paired devices.
 
-There is no restore yet.
+`earcup restore` compares the headphones with a backup, shows what differs, asks, and changes only that. It first saves
+what they have now in `before-restore`, next to the backups, so a restore can be undone with `earcup restore FILE`. It
+can't restore quick access, voice assistants other than the phone's own or the language of voice guidance, and says so if
+they differ. Restoring multipoint drops all Bluetooth connections of the headphones for a few seconds.
 
 ## Installing
 

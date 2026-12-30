@@ -1,5 +1,5 @@
 //! Backups: one JSON file with the headset's own replies, and the same settings in readable
-//! form. Restoring will use the replies; the readable part is for people.
+//! form. Restoring uses the replies; the readable part is for people.
 
 use std::env;
 use std::fs::{self, OpenOptions};
@@ -106,7 +106,12 @@ pub fn directory() -> Result<PathBuf> {
 
 /// Reads the headset and saves a dated file in `directory`.
 pub fn make<L: Link>(session: &mut Session<L>, directory: &Path) -> Result<(PathBuf, Backup)> {
-    let backup = Backup::new(&read(session)?, SystemTime::now())?;
+    save_new(&read(session)?, directory)
+}
+
+/// Saves what was read to a dated file in `directory`.
+pub fn save_new(readout: &Readout, directory: &Path) -> Result<(PathBuf, Backup)> {
+    let backup = Backup::new(readout, SystemTime::now())?;
     fs::create_dir_all(directory)
         .with_context(|| format!("can't create {}", directory.display()))?;
     let path = directory.join(backup.default_name());

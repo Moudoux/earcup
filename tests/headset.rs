@@ -2,10 +2,12 @@
 //! real framing, and fails the test when it gets anything but a known GET or, if the test
 //! allows changes, one of the changes agreed in `docs/PLAN.md`.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use earcup::backup::{Backup, differences, ensure, latest};
@@ -17,6 +19,7 @@ use earcup::change::{
 };
 use earcup::frame::{ACK, Decoder, Frame};
 use earcup::readout::{Bytes, Functions, Readout, Replies, identify, read};
+use earcup::restore::{Patience, Plan, Restored, restore};
 use earcup::session::{Link, Session};
 use earcup::settings::{
     Equalizer, NoiseButton, NoiseControl, NoiseMode, PowerOff, Preset, Priority, Sensitivity,
@@ -60,6 +63,11 @@ struct FakeHeadset {
     alerts: bool,
     /// Only multipoint may be switched, and not the touch panel, which is otherwise the only one.
     multipoint: bool,
+    /// Acknowledge changes with this command and subject, and do nothing.
+    refuse: Option<[u8; 2]>,
+    /// Close the connection at the change with this command and subject, and stay away.
+    leave_at: Option<[u8; 2]>,
+    gone: bool,
     /// The headset closed the connection.
     closed: bool,
     acks: usize,
@@ -79,6 +87,9 @@ enum OnChange {
     AskToReconnect,
     /// Ask this about any change, which gets no answer.
     AskThis(u8),
+    /// What a WH-1000XM5 does with every setting: ask before it switches the touch panel off, and
+    /// ask and hang up for multipoint. Both may be switched.
+    AsMeasured,
     /// Ask whether it may drop its connections, and on a yes make the change and do that.
     AskAndDrop(Hangup),
     /// Make it, and switch the mode too, as if the button was pressed meanwhile.
@@ -144,9 +155,15 @@ impl FakeHeadset {
         if let [0x98, 0x00, message, 1] = *change {
             let (asked, held) = self.held.take().expect("an answer needs a question");
             assert_eq!(message, asked, "an answer to another question");
-            assert_eq!(message == 0x07, self.multipoint, "not an agreed answer");
+            let is_multipoint = self.general_name(held[1]).starts_with(b"MULTIPOINT");
+            assert_eq!(message == 0x07, is_multipoint, "not an agreed answer");
             self.apply(0x0c, &held);
-            if let Some(OnChange::AskAndDrop(how)) = self.changes {
+            let how = match self.changes {
+                Some(OnChange::AskAndDrop(how)) => Some(how),
+                Some(OnChange::AsMeasured) if is_multipoint => Some(Hangup::AfterAnnouncing),
+                _ => None,
+            };
+            if let Some(how) = how {
                 self.closed = true;
                 if how == Hangup::BeforeTheAck {
                     self.outbox.clear();
@@ -154,19 +171,35 @@ impl FakeHeadset {
             }
             return;
         }
+        if self
+            .refuse
+            .is_some_and(|refused| change.starts_with(&refused))
+        {
+            return;
+        }
+        if self.leave_at.is_some_and(|last| change.starts_with(&last)) {
+            (self.closed, self.gone) = (true, true);
+            return;
+        }
+        let mut is_multipoint = false;
         if change[0] == 0xd8 {
-            let ask = [0xd0, change[1], 1];
-            let (_, _, info) = self.replies.iter().find(|(_, q, _)| q == &ask).unwrap();
-            let name: &[u8] = if self.multipoint {
-                b"\x12MULTIPOINT_SETTING"
-            } else {
-                b"\x13TOUCH_PANEL_SETTING"
-            };
-            assert!(info[4..].starts_with(name), "{info:02x?}");
+            let name = self.general_name(change[1]);
+            is_multipoint = name == b"MULTIPOINT_SETTING";
+            assert!(
+                is_multipoint || name == b"TOUCH_PANEL_SETTING",
+                "{name:02x?}"
+            );
+            if self.changes != Some(OnChange::AsMeasured) {
+                assert_eq!(is_multipoint, self.multipoint, "the wrong general setting");
+            }
         }
         let question = match self.changes {
             Some(OnChange::AskThis(message)) => Some(message),
             Some(OnChange::AskAndDrop(_)) => Some(0x07),
+            Some(OnChange::AsMeasured) if self.alerts && is_multipoint => Some(0x07),
+            Some(OnChange::AsMeasured) if self.alerts && change[0] == 0xd8 && change[3] == 1 => {
+                Some(0x0a)
+            }
             _ => None,
         };
         if let Some(message) = question {
@@ -186,6 +219,21 @@ impl FakeHeadset {
             return;
         }
         self.apply(table, change);
+    }
+
+    /// The name of the general setting with this number.
+    fn general_name(&self, subject: u8) -> Vec<u8> {
+        let ask = [0xd0, subject, 1];
+        let (_, _, info) = self.replies.iter().find(|(_, q, _)| q == &ask).unwrap();
+        info[5..][..usize::from(info[4])].to_vec()
+    }
+
+    /// What starts afresh with every connection.
+    fn reconnect(&mut self) {
+        (self.expected, self.alerts, self.held) = (0, false, None);
+        self.closed = false;
+        self.outbox.clear();
+        self.decoder = Decoder::default();
     }
 
     fn apply(&mut self, table: u8, change: &[u8]) {
@@ -257,7 +305,10 @@ impl FakeHeadset {
             self.say(table, &reply);
         }
         // As measured: without the touch panel there is no voice assistant either.
-        if change[0] == 0xd8 && change[3] == 1 && !self.multipoint {
+        if change[0] == 0xd8
+            && change[3] == 1
+            && self.general_name(change[1]) == b"TOUCH_PANEL_SETTING"
+        {
             let mut known = self.replies.iter_mut();
             let (_, _, reply) = known.find(|(_, q, _)| q == &[0xf6, 0x04]).unwrap();
             *reply = vec![0xf7, 0x04, 0xff];
@@ -366,6 +417,20 @@ impl Link for &mut FakeHeadset {
             *slot = byte;
         }
         Ok(n)
+    }
+}
+
+/// A fake headset that several connections use, one after the other.
+#[derive(Clone)]
+struct Shared(Rc<RefCell<FakeHeadset>>);
+
+impl Link for Shared {
+    fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
+        (&mut *self.0.borrow_mut()).send(bytes)
+    }
+
+    fn receive(&mut self, buffer: &mut [u8], timeout: Duration) -> io::Result<usize> {
+        (&mut *self.0.borrow_mut()).receive(buffer, timeout)
     }
 }
 
@@ -1013,8 +1078,7 @@ fn connected<'a, T>(
     headset: &'a mut FakeHeadset,
     change: impl FnOnce(&mut Session<&'a mut FakeHeadset>, &Functions) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    (headset.expected, headset.alerts, headset.held) = (0, false, None);
-    headset.closed = false;
+    headset.reconnect();
     let short = Duration::from_millis(20);
     let mut session = Session::new(headset).with_waits(short, short);
     let functions = identify(&mut session)?.functions;
@@ -1406,8 +1470,6 @@ fn multipoint_drops_the_connection_and_is_read_over_a_new_one() {
                     vec![0x98, 0, 0x07, 1],
                 ];
                 assert_eq!(headset.changed, sent);
-                headset.outbox.clear();
-                headset.decoder = Decoder::default();
                 assert_eq!(connected(&mut headset, multipoint).unwrap(), on);
             }
             headset.expected = 0;
@@ -1753,4 +1815,280 @@ fn auto_power_off_that_did_not_stick_is_an_error() {
             .contains("asked for never, but it has when taken off"),
         "{error}"
     );
+}
+
+/// The recording with other values for all settings that can be restored: noise cancelling off,
+/// focus on voice, another level, all modes, Bright, and so on.
+fn all_different() -> FakeHeadset {
+    let mut headset = FakeHeadset::new(XM5);
+    for (query, reply) in [
+        ("66 17", "67 17 01 00 00 01 05"),
+        ("66 30", "67 30 01"),
+        ("56 00", "57 00 10 06 09 0a 0f 11 11 13"),
+        ("e6 01", "e7 01 00"),
+        ("e6 00", "e7 00 01"),
+        ("f6 0c", "f7 0c 00 01"),
+        ("fa 0c", "fb 0c 02 03"),
+        ("f6 01", "f7 01 01"),
+        ("26 05", "27 05 11 00"),
+        ("f6 04", "f7 04 ff"),
+        ("d6 d1", "d7 d1 00 01"),
+        ("d6 d2", "d7 d2 00 01"),
+        ("46 01", "47 01 01 01"),
+    ] {
+        headset = headset.with(&unhex(query), Some(&unhex(reply)));
+    }
+    headset.changes = Some(OnChange::AsMeasured);
+    headset
+}
+
+/// Restores what `backup` has, over as many connections as it takes. Returns the plan, what came of
+/// it, and the headset.
+fn restored(backup: &Replies, mut headset: FakeHeadset) -> (Plan, Restored, FakeHeadset) {
+    let now = read_from(&mut headset).unwrap();
+    let plan = Plan::new(backup, &now.replies);
+    let shared = Shared(Rc::new(RefCell::new(headset)));
+    let short = Duration::from_millis(20);
+    let connect = || {
+        {
+            let mut headset = shared.0.borrow_mut();
+            anyhow::ensure!(!headset.gone, "the headphones aren't connected");
+            headset.reconnect();
+        }
+        let mut session = Session::new(shared.clone()).with_waits(short, short);
+        let functions = identify(&mut session)?.functions;
+        Ok((session, functions))
+    };
+    let patience = Patience {
+        limit: Duration::from_millis(50),
+        pause: Duration::from_millis(5),
+    };
+    let restored = restore(&plan, patience, connect).unwrap();
+    let mut headset = shared.0.take();
+    headset.reconnect();
+    (plan, restored, headset)
+}
+
+fn labels(plan: &Plan) -> Vec<&str> {
+    plan.changes.iter().map(|change| change.label).collect()
+}
+
+#[test]
+fn restores_everything_and_back() {
+    let original = read_from(&mut FakeHeadset::new(XM5)).unwrap();
+    let other = read_from(&mut all_different()).unwrap();
+
+    let (plan, done, mut headset) = restored(&original.replies, all_different());
+    assert_eq!(plan.skipped, []);
+    let expected = [
+        "Noise button",
+        "DSEE",
+        "Speak-to-Chat",
+        "Speak-to-Chat options",
+        "Pause when removed",
+        "Auto power off",
+        "Voice guidance",
+        "Equaliser",
+        "Noise control",
+        "Touch panel",
+        "Voice assistant",
+        "Connection priority",
+        "Multipoint",
+    ];
+    assert_eq!(labels(&plan), expected);
+    assert!(plan.drops_connections() && plan.changes_codec());
+    assert_eq!(done.done, plan.changes);
+    assert!(done.failed.is_empty() && done.left.is_empty());
+    let sent = [
+        "68 30 02",
+        "e8 01 01",
+        "f8 0c 01 01",
+        "fc 0c 00 03",
+        "fc 0c 00 01",
+        "f8 01 00",
+        "28 05 10 00",
+        "48 01 00",
+        "58 00 a0 00",
+        "58 00 a0 06 14 14 11 0a 0d 10",
+        // Through ambient sound, one value at a time.
+        "68 17 01 01 01 01 05",
+        "68 17 01 01 01 01 14",
+        "68 17 01 01 01 00 14",
+        "68 17 01 01 00 00 14",
+        "94 00 00",
+        "d8 d1 00 00",
+        "94 00 00",
+        "f8 04 30",
+        "e8 00 00",
+        "94 00 00",
+        "d8 d2 00 00",
+        "98 00 07 01",
+    ];
+    assert_eq!(headset.changed, sent.map(unhex));
+    let after = read_from(&mut headset).unwrap();
+    assert_eq!(after.replies, original.replies);
+
+    // The other way around the touch panel goes off, and takes the voice assistant with it.
+    headset.reconnect();
+    headset.changed.clear();
+    let (plan, done, mut headset) = restored(&other.replies, headset);
+    assert_eq!(plan.skipped, []);
+    assert_eq!(labels(&plan).len(), 12);
+    assert!(!labels(&plan).contains(&"Voice assistant"));
+    assert_eq!(done.done, plan.changes);
+    assert!(headset.changed.contains(&unhex("98 00 0a 01")));
+    let after = read_from(&mut headset).unwrap();
+    assert_eq!(differences(&other.replies, &after.replies), []);
+}
+
+#[test]
+fn restores_only_what_differs() {
+    let backup = read_from(&mut FakeHeadset::new(XM5)).unwrap().replies;
+    let mut same = FakeHeadset::new(XM5).with(&[0x22, 0], Some(&[0x23, 0, 12, 1]));
+    let now = read_from(&mut same).unwrap().replies;
+    assert_eq!(Plan::new(&backup, &now), Plan::default());
+
+    // Only the mode: no need for ambient sound.
+    let mut off = FakeHeadset::new(XM5).with(&NOISE_GET, Some(&unhex("67 17 01 00 00 00 14")));
+    off.changes = Some(OnChange::AsMeasured);
+    let (plan, _, headset) = restored(&backup, off);
+    assert_eq!(labels(&plan), ["Noise control"]);
+    assert_eq!(headset.changed, [unhex("68 17 01 01 00 00 14")]);
+
+    // Only one level.
+    let one = unhex("57 00 a0 06 14 14 11 0a 0d 0f");
+    let mut one = FakeHeadset::new(XM5).with(&EQ_GET, Some(&one));
+    one.changes = Some(OnChange::AsMeasured);
+    let (plan, _, headset) = restored(&backup, one);
+    assert_eq!(labels(&plan), ["Equaliser"]);
+    assert!(!plan.drops_connections() && !plan.changes_codec());
+    assert_eq!(headset.changed, [unhex("58 00 a0 06 14 14 11 0a 0d 10")]);
+}
+
+#[test]
+fn what_cant_be_restored_is_skipped_and_named() {
+    let now = read_from(&mut FakeHeadset::new(XM5)).unwrap().replies;
+    for (query, reply, label, reason) in [
+        ("f6 0d", "f7 0d 02 01 00", "Quick access", "can't set it"),
+        (
+            "f6 04",
+            "f7 04 31",
+            "Voice assistant",
+            "not Google Assistant",
+        ),
+        ("f6 04", "f7 04 ff", "Voice assistant", "not none"),
+        ("f6 04", "f7 04 77", "Voice assistant", "f7 04 77"),
+        (
+            "46 01",
+            "47 01 00 02",
+            "Voice guidance language",
+            "backup 02",
+        ),
+        ("26 05", "27 05 00 00", "Auto power off", "27 05 00 00"),
+        ("e6 00", "e7 00 02", "Connection priority", "e7 00 02"),
+        ("e6 01", "e7 01 07", "DSEE", "e7 01 07"),
+        ("66 17", "67 17 01 01 02 00 14", "Noise control", "67 17"),
+        ("56 00", "57 00 a0 06 14 14", "Equaliser", "57 00 a0"),
+        ("d6 d2", "d7 d2 01 00", "Multipoint", "(01 00)"),
+    ] {
+        let mut other = FakeHeadset::new(XM5).with(&unhex(query), Some(&unhex(reply)));
+        let backup = read_from(&mut other).unwrap().replies;
+        let plan = Plan::new(&backup, &now);
+        assert_eq!(plan.changes, [], "{reply}");
+        let [skipped] = &plan.skipped[..] else {
+            panic!("{reply}: {plan:?}");
+        };
+        assert_eq!(skipped.label, label, "{reply}");
+        assert!(
+            skipped.reason.contains(reason),
+            "{reply}: {}",
+            skipped.reason
+        );
+    }
+
+    // A setting that this headset doesn't have, and one that the backup doesn't.
+    let mut less = now.clone();
+    less.remove("dsee");
+    let plan = Plan::new(&now, &less);
+    assert_eq!((plan.changes.len(), plan.skipped.len()), (0, 1));
+    assert_eq!(plan.skipped[0].label, "DSEE");
+    assert_eq!(Plan::new(&less, &now), Plan::default());
+}
+
+/// General settings are compared by name, so other numbers change nothing.
+#[test]
+fn a_backup_with_other_numbers_restores_by_name() {
+    let backup = read_from(&mut FakeHeadset::new(XM5)).unwrap().replies;
+    let swapped = || {
+        let mut headset = FakeHeadset::new(&with_names_swapped());
+        headset.changes = Some(OnChange::AsMeasured);
+        headset
+    };
+    let now = read_from(&mut swapped()).unwrap().replies;
+    assert_eq!(Plan::new(&backup, &now), Plan::default());
+
+    let off = swapped().with(&[0xd6, 0xd1], Some(&unhex("d7 d1 00 01")));
+    let (plan, _, headset) = restored(&backup, off);
+    assert_eq!(labels(&plan), ["Multipoint"]);
+    let sent = ["94 00 00", "d8 d1 00 00", "98 00 07 01"];
+    assert_eq!(headset.changed, sent.map(unhex));
+}
+
+#[test]
+fn one_failure_does_not_stop_the_rest() {
+    let backup = read_from(&mut FakeHeadset::new(XM5)).unwrap().replies;
+    for refuse in [[0xe8, 0x01], [0xd8, 0xd2]] {
+        let mut headset = all_different();
+        headset.refuse = Some(refuse);
+        let (plan, done, _) = restored(&backup, headset);
+        assert_eq!(done.done.len(), plan.changes.len() - 1);
+        assert!(done.left.is_empty());
+        let [(change, error)] = &done.failed[..] else {
+            panic!("{:?}", done.failed);
+        };
+        let label = if refuse[0] == 0xe8 {
+            "DSEE"
+        } else {
+            "Multipoint"
+        };
+        assert_eq!(change.label, label);
+        let error = format!("{error:#}");
+        assert!(error.contains("didn't keep the change"), "{error}");
+    }
+
+    // The headphones don't stay in ambient sound mode if the level fails.
+    let mut backup = backup;
+    backup.insert(
+        "noise_control".to_owned(),
+        Bytes(unhex("67 17 01 01 00 00 00")),
+    );
+    let (_, done, headset) = restored(&backup, all_different());
+    assert_eq!(done.failed.len(), 1);
+    let error = format!("{:#}", done.failed[0].1);
+    assert!(error.contains("not 1 to 20"), "{error}");
+    let mut modes = headset
+        .changed
+        .iter()
+        .filter(|c| c.starts_with(&[0x68, 0x17]));
+    assert_eq!(modes.next_back(), Some(&unhex("68 17 01 01 00 01 05")));
+}
+
+#[test]
+fn a_lost_connection_stops_the_restore() {
+    let backup = read_from(&mut FakeHeadset::new(XM5)).unwrap().replies;
+    for (last, label, done, left) in [
+        ([0xf8, 0x0c], "Speak-to-Chat", 2, 10),
+        ([0xe8, 0x00], "Connection priority", 11, 1),
+        ([0xd8, 0xd2], "Multipoint", 12, 0),
+    ] {
+        let mut headset = all_different();
+        headset.leave_at = Some(last);
+        let (_, result, headset) = restored(&backup, headset);
+        assert_eq!((result.done.len(), result.left.len()), (done, left));
+        assert_eq!(result.failed.len(), 1);
+        assert_eq!(result.failed[0].0.label, label);
+        let error = format!("{:#}", result.failed[0].1);
+        assert!(error.contains("may or may not have changed"), "{error}");
+        assert!(headset.changed.last().unwrap().starts_with(&last));
+    }
 }

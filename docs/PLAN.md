@@ -6,7 +6,7 @@ someone's code), **measured** (seen on a WH-1000XM5, firmware 2.3.1, 2026-12-30)
 ## 1. Rules
 
 1. **No setting changes without being asked for.** Reading can't change any: `Query` has a private constructor that only
-   takes GET commands, checked at compile time. Only `earcup set` sends a `Change`.
+   takes GET commands, checked at compile time. Only `earcup set` and `earcup restore` send a `Change`.
 2. **Never send the dangerous ones.** Factory reset is `f8 09 01`, the same command byte (`f8`) as Speak-to-Chat and
    pause when removed. So `Change` is built per setting from a closed list of table, command and subject (section 4),
    also checked at compile time, and the fake headset in the tests refuses everything else. There is never a "send these
@@ -31,6 +31,7 @@ serde_json. One static binary (1.8 MB).
 | `src/readout.rs` | Reads everything; keeps the raw replies |
 | `src/settings.rs` | What the replies mean, as a struct (JSON) and as lines |
 | `src/backup.rs` | Backup files, comparing |
+| `src/restore.rs` | What to restore, in which order, and what can't be |
 | `src/functions.rs` | Names of the function numbers |
 
 ## 3. Protocol
@@ -251,13 +252,44 @@ does the connection. After `98 00 07 01` it announces `d9 d2 00 V`, hangs up wit
 - **It was quick:** read back over the new connection 4 s after the yes for off, and 3 s for on. LDAC came back both times,
   and no other setting changed. With a second device connected it hasn't been tried.
 
+**Restoring** (agreed 2026-12-30; measured on the XM5, all settings away and back): `earcup restore [FILE] [--yes]`, by default the newest
+backup. It has no messages of its own, only those above.
+
+1. The model has to match. Another firmware version is only mentioned.
+2. It shows what differs, what it skips and why, and whether the sound or the connection is interrupted, and asks once.
+   Without a terminal it needs `--yes`. That yes also covers the questions `0a`, `0c` and `07`, and no others.
+3. It saves what the headset has now in `before-restore`, a folder next to the backups, so that the newest backup, which
+   `earcup diff` and the next restore use, stays the same.
+4. It writes only what differs, reading each one back, in this order:
+   - Those that don't depend on others: noise button, DSEE, Speak-to-Chat and its options, pause when removed, auto power
+     off, voice guidance.
+   - The equaliser: the preset, then its levels, which can only be set while it's active.
+   - Noise control. If the level or focus on voice differs: ambient sound first, then those, then the mode of the backup,
+     also if setting them failed.
+   - The touch panel, then the voice assistant, which switching the panel off sets to none.
+   - The connection priority, which can reset the connection, then a new connection.
+   - Multipoint, which always drops it.
+5. It reads everything again and compares. Exit code 0 is the same, 1 is any difference left, skipped ones too, 2 an error.
+
+- **Skipped:** quick access, voice assistants other than the phone's own, the language of voice guidance, times for auto
+  power off, and values earcup doesn't know. General settings are compared by name.
+- **When one fails** the others go on, over a new connection, because the headset may still wait for an answer. If the
+  connection is lost when it shouldn't be, it stops and lists what wasn't tried. This is only tried with the fake headset.
+- **Measured:** 12 settings to other values in 12 s, and 13 back in 13 s, the voice assistant being the one more. All were
+  read back. The only questions were `0a` for the touch panel off and `07` for multipoint both ways. Multipoint works over
+  the new connection right after the connection priority. LDAC was back a second after the second restore.
+- The first new connection after the drop can fail: it did in one of the two runs, 3 s after the yes, and the next attempt a
+  second later worked (measured). That is what trying again is for.
+- Focus on voice and the level stay as set after switching from ambient sound to off (measured). Manual had kept its levels
+  while Bright was on, so going back needed only the preset.
+
 ## 5. Steps
 
 1. **Reading and backups** (0.1). Done, except trying it on an XM6.
 2. **Changing settings**, as in section 4. Done on the XM5: the noise control mode, ambient level, focus on
    voice, noise button, equaliser, DSEE, Speak-to-Chat, pause when removed, touch panel, the phone's own voice
    assistant, voice guidance, connection priority, auto power off and multipoint.
-3. **Restore** from a backup: show the differences, ask, then write only those.
+3. **Restore** from a backup, as in section 4. Done on the XM5.
 4. **KDE.** Not designed. Likely a Plasma widget that runs `earcup --json`. A daemon only if it has to follow changes
    live (the headset does send notifications while connected).
 

@@ -1,7 +1,6 @@
-use std::io::{self, ErrorKind, Write};
-use std::path::PathBuf;
+use std::io::{self, ErrorKind, IsTerminal, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
@@ -16,7 +15,8 @@ use earcup::change::{
 };
 use earcup::functions;
 use earcup::query::Table;
-use earcup::readout;
+use earcup::readout::{self, Functions, Readout};
+use earcup::restore::{self, Patience, Plan, Planned, Restored};
 use earcup::session::Session;
 use earcup::settings::{
     Equalizer, NoiseButton, NoiseMode, PowerOff, Priority, Sensitivity, Settings, Timeout, rows,
@@ -25,7 +25,8 @@ use earcup::settings::{
 
 /// Read, back up and change the settings of Sony WH-1000XM headphones.
 ///
-/// The headphones must be connected to this computer. Only `earcup set` changes anything.
+/// The headphones must be connected to this computer. Only `earcup set` and `earcup restore` change
+/// anything.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
@@ -60,6 +61,17 @@ enum Command {
     Diff {
         /// Default: the newest backup of this model
         file: Option<PathBuf>,
+    },
+    /// Put the settings back as they are in a backup; exits with 1 if something still differs
+    ///
+    /// Shows what differs and asks first. Changes only that, and reads it back to check. What the
+    /// headphones have now is saved first, in `before-restore` next to the backups.
+    Restore {
+        /// Default: the newest backup of this model
+        file: Option<PathBuf>,
+        /// Don't ask, for scripts
+        #[arg(long)]
+        yes: bool,
     },
     /// Change a setting, and read it back to check
     ///
@@ -223,18 +235,7 @@ fn run(cli: &Cli) -> Result<(String, ExitCode)> {
         }
         Command::Diff { file } => {
             let readout = readout::read(&mut session)?;
-            let (path, backup) = match file {
-                Some(file) => (file.clone(), Backup::load(file)?),
-                None => backup::latest(&backup::directory()?, &readout.model)?,
-            };
-            if backup.model != readout.model {
-                bail!(
-                    "{} is of a {}, not a {}",
-                    path.display(),
-                    backup.model,
-                    readout.model
-                );
-            }
+            let (path, backup) = backup_of(&readout.model, file.as_deref())?;
             let differences = backup::differences(&backup.replies, &readout.replies);
             if !differences.is_empty() {
                 code = ExitCode::from(1);
@@ -253,6 +254,12 @@ fn run(cli: &Cli) -> Result<(String, ExitCode)> {
                     .collect();
                 format!("Changed since {}\n\n{}", path.display(), table(&lines))
             }
+        }
+        Command::Restore { file, yes } => {
+            let now = readout::read(&mut session)?;
+            // Not kept open while someone reads a question.
+            drop(session);
+            return run_restore(cli, device, file.as_deref(), &now, *yes);
         }
         Command::Set(setting) => {
             let headset = readout::identify(&mut session)?;
@@ -452,54 +459,229 @@ fn plain(value: &serde_json::Value) -> String {
     }
 }
 
+/// How long to wait for headphones that dropped the connection.
+const PATIENCE: Patience = Patience {
+    limit: Duration::from_secs(60),
+    pause: Duration::from_secs(1),
+};
+
 /// Waits for the headphones to come back after they dropped the connection to switch multipoint,
 /// and reads it over a new one.
 fn multipoint_after_drop(device: Address, on: bool, trace: bool) -> Result<bool> {
-    const LIMIT: Duration = Duration::from_secs(60);
-    const HINT_AFTER: Duration = Duration::from_secs(8);
-
     eprintln!("earcup: the headphones dropped their connections to do this; waiting for them");
-    let start = Instant::now();
+    let mut connect = connector(device, trace);
+    let read = PATIENCE.retry(|| {
+        let (mut session, functions) = connect()?;
+        if change::multipoint(&mut session, &functions)? != on {
+            bail!("the headset came back with the old value");
+        }
+        Ok(on)
+    });
+    read.context("multipoint may or may not have changed; `earcup` shows it")
+}
+
+/// Makes a new connection to headphones that may have dropped the last one, one attempt a call.
+/// Says so once if they stay away.
+fn connector(device: Address, trace: bool) -> impl FnMut() -> Result<(Session<Rfcomm>, Functions)> {
+    const HINT_AFTER: Duration = Duration::from_secs(8);
+    let mut away: Option<Instant> = None;
     let mut hinted = false;
-    read_until(LIMIT, Duration::from_secs(1), on, || {
+    move || {
         // Asking a device that isn't connected would make a connection without sound.
         if !connected_devices()?.contains(&device) {
-            if !hinted && start.elapsed() > HINT_AFTER {
+            let since = *away.get_or_insert_with(Instant::now);
+            if !hinted && since.elapsed() > HINT_AFTER {
                 hinted = true;
                 eprintln!("earcup: they aren't back yet; connect them again as you usually do");
             }
             bail!("the headphones aren't connected");
         }
+        away = None;
         let (device, channel) = find(Some(device))?;
         let mut session = Session::new(connect(device, channel)?).with_trace(trace);
         let functions = readout::identify(&mut session)?.functions;
-        change::multipoint(&mut session, &functions)
-    })
+        Ok((session, functions))
+    }
 }
 
-/// Reads multipoint until it is `wanted` or the time is up: right after a dropped connection,
-/// reading can fail, or still give the old state.
-fn read_until(
-    limit: Duration,
-    pause: Duration,
-    wanted: bool,
-    mut read: impl FnMut() -> Result<bool>,
-) -> Result<bool> {
-    let start = Instant::now();
-    loop {
-        let state = read();
-        if matches!(state, Ok(on) if on == wanted) {
-            return state;
-        }
-        if start.elapsed() >= limit {
-            state.context(
-                "multipoint may or may not have changed: the headphones didn't come back in time. \
-                 Connect them again; `earcup` shows it",
-            )?;
-            bail!("the headset said it would switch multipoint, but it didn't");
-        }
-        sleep(pause);
+/// The backup in `file`, or the newest one. It has to be of this model.
+fn backup_of(model: &str, file: Option<&Path>) -> Result<(PathBuf, Backup)> {
+    let (path, backup) = match file {
+        Some(file) => (file.to_owned(), Backup::load(file)?),
+        None => backup::latest(&backup::directory()?, model)?,
+    };
+    if backup.model != model {
+        bail!("{} is of a {}, not a {model}", path.display(), backup.model);
     }
+    Ok((path, backup))
+}
+
+fn run_restore(
+    cli: &Cli,
+    device: Address,
+    file: Option<&Path>,
+    now: &Readout,
+    yes: bool,
+) -> Result<(String, ExitCode)> {
+    let (path, backup) = backup_of(&now.model, file)?;
+    let plan = Plan::new(&backup.replies, &now.replies);
+    if backup.firmware != now.firmware {
+        eprintln!(
+            "earcup: the backup is from firmware {}, and the headphones have {} now",
+            backup.firmware, now.firmware
+        );
+    }
+    if plan.changes.is_empty() {
+        let restored = Restored::default();
+        return restore_report(cli.json, &path, &plan, &restored, &[]);
+    }
+    if !cli.json || !yes {
+        eprint!("{}", plan_text(&path, &plan));
+    }
+    if !yes && !confirmed()? {
+        bail!("nothing changed");
+    }
+    let (saved, _) = backup::save_new(now, &backup::directory()?.join("before-restore"))?;
+    eprintln!("earcup: saved the settings of now to {}", saved.display());
+
+    let mut connect = connector(device, cli.trace);
+    let restored = restore::restore(&plan, PATIENCE, &mut connect)?;
+    let after = PATIENCE.retry(|| readout::read(&mut connect()?.0));
+    let after = after.with_context(|| {
+        let failed = restored.failed.iter();
+        let failed: String = failed
+            .map(|(change, error)| format!("{}: {error:#}; ", change.label))
+            .collect();
+        format!(
+            "{failed}some settings may have changed, but reading them again failed; `earcup diff` \
+             compares them"
+        )
+    })?;
+    let differences = backup::differences(&backup.replies, &after.replies);
+    restore_report(cli.json, &path, &plan, &restored, &differences)
+}
+
+/// What a restore will do, before the question.
+fn plan_text(path: &Path, plan: &Plan) -> String {
+    let changes = plan.changes.iter();
+    let rows: Vec<_> = changes
+        .map(|c| (c.label.to_owned(), format!("{} -> {}", c.now, c.backup)))
+        .collect();
+    let mut text = format!("Restoring {}\n\n{}", path.display(), table(&rows));
+    text += &skipped_text(plan);
+    text.push('\n');
+    if plan.changes_codec() {
+        text += "The connection priority changes the codec and interrupts the sound.\n";
+    }
+    if plan.drops_connections() {
+        text += "The headphones drop all their Bluetooth connections to switch multipoint.\n";
+    }
+    text
+}
+
+fn skipped_text(plan: &Plan) -> String {
+    if plan.skipped.is_empty() {
+        return String::new();
+    }
+    let skipped = plan.skipped.iter();
+    let rows: Vec<_> = skipped
+        .map(|s| (s.label.clone(), s.reason.clone()))
+        .collect();
+    format!("\nNot restored:\n\n{}", table(&rows))
+}
+
+/// Asks on the terminal. Only a clear yes counts.
+fn confirmed() -> Result<bool> {
+    if !io::stdin().is_terminal() {
+        bail!(
+            "nothing changed: there is no terminal to ask on. Add --yes to restore without asking"
+        );
+    }
+    eprint!("Restore these? [y/N] ");
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    Ok(is_yes(&answer))
+}
+
+fn is_yes(answer: &str) -> bool {
+    ["y", "yes"].contains(&answer.trim().to_ascii_lowercase().as_str())
+}
+
+/// The result, and exit code 1 if anything still differs from the backup.
+fn restore_report(
+    json: bool,
+    path: &Path,
+    plan: &Plan,
+    restored: &Restored,
+    differences: &[(String, String, String)],
+) -> Result<(String, ExitCode)> {
+    let is_same = plan.skipped.is_empty()
+        && restored.failed.is_empty()
+        && restored.left.is_empty()
+        && differences.is_empty();
+    let code = if is_same {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    };
+    if json {
+        let change = |c: &Planned| json!({"setting": c.label, "before": c.now, "backup": c.backup});
+        let failed = restored.failed.iter().map(|(c, error)| {
+            json!({"setting": c.label, "before": c.now, "backup": c.backup, "error": format!("{error:#}")})
+        });
+        let differences = differences.iter().map(
+            |(setting, then, now)| json!({"setting": setting.trim(), "backup": then, "now": now}),
+        );
+        let skipped = plan.skipped.iter();
+        let skipped = skipped.map(|s| json!({"setting": s.label, "reason": s.reason}));
+        let text = pretty(&json!({
+            "file": path,
+            "restored": restored.done.iter().map(change).collect::<Vec<_>>(),
+            "failed": failed.collect::<Vec<_>>(),
+            "not_tried": restored.left.iter().map(change).collect::<Vec<_>>(),
+            "skipped": skipped.collect::<Vec<_>>(),
+            "differences": differences.collect::<Vec<_>>(),
+        }))?;
+        return Ok((text, code));
+    }
+    let mut text = String::new();
+    for c in &restored.done {
+        text += &change_line(c.label, &c.now, &c.backup);
+    }
+    for (c, error) in &restored.failed {
+        text += &format!("{} failed: {error:#}\n", c.label);
+    }
+    for c in &restored.left {
+        text += &format!("{} wasn't tried: the connection was lost\n", c.label);
+    }
+    text += &skipped_text(plan);
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    if differences.is_empty() {
+        let but = if is_same {
+            ""
+        } else {
+            ", except for the above"
+        };
+        text += &format!("Same as {}{but}\n", path.display());
+    } else {
+        let rows = differences.iter();
+        let rows: Vec<_> = rows
+            .map(|(label, then, now)| {
+                (
+                    label.trim().to_owned(),
+                    format!("{now}, in the backup {then}"),
+                )
+            })
+            .collect();
+        text += &format!(
+            "Still different from {}\n\n{}",
+            path.display(),
+            table(&rows)
+        );
+    }
+    Ok((text, code))
 }
 
 /// The headset and the channel of its settings service.
@@ -554,19 +736,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn multipoint_is_read_until_it_changed_or_the_time_is_up() {
-        let read = |limit, mut states: Vec<Result<bool>>| {
-            states.reverse();
-            let next = || states.pop().unwrap_or_else(|| bail!("gone"));
-            read_until(limit, Duration::from_millis(1), false, next)
-        };
-        let long = Duration::from_secs(60);
-        let states = vec![Err(anyhow::anyhow!("gone")), Ok(true), Ok(false)];
-        assert!(!read(long, states).unwrap());
-        let error = read(Duration::ZERO, vec![]).unwrap_err().to_string();
-        assert!(error.contains("may or may not have changed"), "{error}");
-        let error = read(Duration::ZERO, vec![Ok(true)]).unwrap_err();
-        assert!(error.to_string().contains("but it didn't"), "{error}");
+    fn only_a_clear_yes_counts() {
+        for answer in ["y\n", "Y", " yes \n"] {
+            assert!(is_yes(answer), "{answer:?}");
+        }
+        for answer in ["", "\n", "n\n", "yep", "yes no"] {
+            assert!(!is_yes(answer), "{answer:?}");
+        }
     }
 
     #[test]
