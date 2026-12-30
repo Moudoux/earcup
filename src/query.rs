@@ -135,6 +135,9 @@ pub const NOISE_CONTROL: Item =
 pub const NOISE_BUTTON: Item =
     Item::setting("noise_button", &[0x69], Query::new(Table::One, 0x66, 0x30));
 
+/// DSEE, Sony's upscaling of compressed music.
+pub const DSEE: Item = Item::setting("dsee", &[0xe2], Query::new(Table::One, 0xe6, 0x01));
+
 const ANY_PRESET_EQ: &[u8] = &[0x50, 0x52, 0x57];
 
 /// The equaliser: the active preset and its levels. The other presets' can't be asked for.
@@ -184,7 +187,7 @@ pub const ITEMS: &[Item] = {
         EQ_CAPABILITY[2],
         EQ_BANDS,
         EQ,
-        Item::setting("dsee", &[0xe2], Query::new(One, 0xe6, 0x01)),
+        DSEE,
         Item::setting("connection_priority", &[0xe3], Query::new(One, 0xe6, 0x02)),
         Item::setting("connection_priority", &[0xe1], Query::new(One, 0xe6, 0x00)).unless(&[0xe3]),
         Item::setting("speak_to_chat", &[0xfc], Query::new(One, 0xf6, 0x0c)),

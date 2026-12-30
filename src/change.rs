@@ -2,12 +2,12 @@
 //! file, from a typed value, and making one whose command and subject aren't on the list
 //! doesn't compile. The subject counts too: `f8 0c` is Speak-to-Chat, `f8 09` a factory reset.
 
-use std::fmt::Display;
+use std::fmt::{self, Display};
 use std::str::FromStr;
 
 use anyhow::{Context, Result, bail};
 
-use crate::query::{EQ, EQ_BANDS, EQ_CAPABILITY, Item, NOISE_BUTTON, NOISE_CONTROL, Table};
+use crate::query::{DSEE, EQ, EQ_BANDS, EQ_CAPABILITY, Item, NOISE_BUTTON, NOISE_CONTROL, Table};
 use crate::readout::{Functions, to_hex};
 use crate::session::{Link, Session};
 use crate::settings::{
@@ -21,6 +21,7 @@ const fn is_allowed(command: u8, subject: u8) -> bool {
         (0x58, 0x00) // equaliser
             | (0x68, 0x17) // noise control
             | (0x68, 0x30) // noise button
+            | (0xe8, 0x01) // DSEE
     )
 }
 
@@ -80,6 +81,10 @@ impl Change {
         let values = [&[preset.0, count], steps].concat();
         let made = Self::new::<0x58, 0x00>(&values);
         preset.takes_levels().then_some(made)
+    }
+
+    fn dsee(on: bool) -> Self {
+        Self::new::<0xe8, 0x01>(&[u8::from(on)])
     }
 
     pub const fn table(&self) -> Table {
@@ -150,6 +155,16 @@ pub enum NoiseSetting {
     Mode(NoiseMode),
     FocusOnVoice(bool),
     AmbientLevel(AmbientLevel),
+}
+
+/// A setting that is on or off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OnOff(bool);
+
+impl Display for OnOff {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(if self.0 { "on" } else { "off" })
+    }
 }
 
 /// The settings before and after a change. They are the same if there was nothing to change.
@@ -317,6 +332,24 @@ pub fn set_levels<L: Link>(
     make(session, &EQ, decode, &change, before, wanted)
 }
 
+/// Switches DSEE on or off, and reads it back.
+pub fn set_dsee<L: Link>(
+    session: &mut Session<L>,
+    functions: &Functions,
+    on: bool,
+) -> Result<Changed<bool>> {
+    let before = current(session, functions, &DSEE, decode_dsee)?;
+    let wanted = OnOff(on);
+    let changed = if wanted == before {
+        let after = before;
+        Changed { before, after }
+    } else {
+        let change = Change::dsee(on);
+        make(session, &DSEE, decode_dsee, &change, before, wanted)?
+    };
+    Ok(changed.map(|state| state.0))
+}
+
 fn eq_capability(functions: &Functions) -> Result<&'static Item> {
     let one = functions.of(Table::One);
     let mut variants = EQ_CAPABILITY.iter();
@@ -387,6 +420,14 @@ fn decode_preset(reply: &[u8]) -> Option<Preset> {
     }
 }
 
+/// The reply to [`DSEE`], likewise. 1 is on, unlike in most replies.
+fn decode_dsee(reply: &[u8]) -> Option<OnOff> {
+    match *reply {
+        [0xe7, 0x01, value] => settings::on_is_one(value).map(OnOff),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -395,7 +436,7 @@ mod tests {
     fn only_the_list_is_allowed() {
         for command in 0..=255 {
             for subject in 0..=255 {
-                let listed = [(0x58, 0x00), (0x68, 0x17), (0x68, 0x30)];
+                let listed = [(0x58, 0x00), (0x68, 0x17), (0x68, 0x30), (0xe8, 0x01)];
                 let listed = listed.contains(&(command, subject));
                 assert_eq!(
                     is_allowed(command, subject),
@@ -457,6 +498,28 @@ mod tests {
             &[0x67, 0x30, 1, 0],
         ] {
             assert_eq!(decode_button(unknown), None, "{unknown:02x?}");
+        }
+    }
+
+    #[test]
+    fn dsee_messages_read_back_the_same() {
+        for (on, value) in [(false, 0), (true, 1)] {
+            let change = Change::dsee(on);
+            assert_eq!(change.payload(), [0xe8, 0x01, value]);
+            assert_eq!(decode_dsee(&[0xe7, 0x01, value]), Some(OnOff(on)));
+            assert!(change.is_announced_by(0x0c, &[0xe9, 0x01, value]));
+            assert!(!change.is_announced_by(0x0c, &[0xe9, 0x01, 1 - value]));
+            // Whether it can be used right now, and the connection priority.
+            assert!(!change.is_announced_by(0x0c, &[0xe5, 0x01, value]));
+            assert!(!change.is_announced_by(0x0c, &[0xe9, 0x00, value]));
+        }
+        for unknown in [
+            &[0xe7, 0x01, 2][..],
+            &[0xe7, 0x01],
+            &[0xe7, 0x01, 1, 0],
+            &[0xe7, 0x00, 1],
+        ] {
+            assert_eq!(decode_dsee(unknown), None, "{unknown:02x?}");
         }
     }
 

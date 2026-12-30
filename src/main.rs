@@ -93,6 +93,8 @@ enum Setting {
         #[arg(required = true, value_name = "BAND=LEVEL")]
         levels: Vec<BandLevel>,
     },
+    /// Sony's upscaling of compressed music
+    Dsee { state: Switch },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -266,6 +268,11 @@ fn run(cli: &Cli) -> Result<(String, ExitCode)> {
                         return Ok((level_lines(levels, &changed), code));
                     }
                     ("equalizer", "Equaliser", values(changed)?)
+                }
+                Setting::Dsee { state } => {
+                    let on = matches!(state, Switch::On);
+                    let changed = change::set_dsee(&mut session, functions, on)?;
+                    ("dsee", "DSEE", values(changed)?)
                 }
             };
             let (old, new) = (changed.before, changed.after);

@@ -27,9 +27,9 @@ Noise control, equaliser, battery and the rest, without the phone app.
 earcup asks the headphones for their settings over Bluetooth and prints them. It can save them to a file and tell you
 later what changed.
 
-It can also change the noise control (the mode, the ambient sound level, focus on voice and what the button does) and the
-equaliser (the preset, and the levels of Manual and Custom). The other settings are read-only for now; changing them
-comes one at a time.
+It can also change the noise control (the mode, the ambient sound level, focus on voice and what the button does), the
+equaliser (the preset, and the levels of Manual and Custom) and DSEE. The other settings are read-only for now; changing
+them comes one at a time.
 
 ```console
 $ earcup
@@ -73,6 +73,7 @@ Pair and connect the headphones as usual, then:
 | `earcup set focus-on-voice on\|off` | Lets voices through more. Only in ambient sound mode |
 | `earcup set equaliser PRESET` | Chooses a preset, such as `bright`, `bass-boost`, `manual` or `off` |
 | `earcup set equaliser-levels BAND=LEVEL...` | Changes levels, such as `400=3 clear-bass=-2`. Only while Manual or a Custom preset is on |
+| `earcup set dsee on\|off` | Switches DSEE, Sony's upscaling of compressed music |
 | `earcup features` | Lists the functions the headphones say they have |
 
 | Option | What it does |

@@ -92,7 +92,7 @@ marked yes have been sent to an XM5 and stuck. Sources: mos9527 (`HeadphonesV2.c
 | Noise button | `68 30 V`, V 1 to 4 | mos9527; the values in both | yes |
 | Equaliser preset | `58 00 P 00` | both | yes |
 | Equaliser levels, of Manual and Custom only | `58 00 P N L...` | both | yes |
-| DSEE | `e8 01 V` | both | |
+| DSEE | `e8 01 V` | both | yes |
 | Speak-to-Chat, its options | `f8 0c V 01`, `fc 0c S T` | both | |
 | Pause when removed | `f8 01 V` | both | |
 | Touch panel, multipoint | `d8 dN 00 V`, N found by name | both | |
@@ -145,11 +145,17 @@ levels of the active preset. Custom 1 and 2 aren't in use and their levels needn
 Bright is Clear Bass -1, then 0, +5, +7, +7, +9 (measured). The levels of the other fixed presets, and choosing them or
 Custom, haven't been tried; their numbers are from both sources.
 
+**DSEE** (measured on the XM5 with LDAC, off and back), `e8 01 V`, 1 = on and 0 = off: `earcup set dsee on|off`. Only
+for function `e2`, as in mos9527. The XM5 announces it as `e9 01 V` right after the ACK, the same as in both sources, and
+reads back the new value; no other setting changed. A headset can also say that
+DSEE can't be used right now: `e3 01 S`, asked with `e2 01`, and `e5 01 S` unasked, 0 = usable (source, and mos9527's
+recordings of a WF-LC900, which does that in its listening modes). earcup doesn't ask; reading back is what counts.
+
 ## 5. Steps
 
 1. **Reading and backups** (0.1). Done, except trying it on an XM6.
 2. **Changing settings**, as in section 4. Done on the XM5: the noise control mode, ambient level, focus on
-   voice, noise button and equaliser. Then the switches, auto power off.
+   voice, noise button, equaliser and DSEE. Then the other switches, auto power off.
 3. **Restore** from a backup: show the differences, ask, then write only those.
 4. **KDE.** Not designed. Likely a Plasma widget that runs `earcup --json`. A daemon only if it has to follow changes
    live (the headset does send notifications while connected).

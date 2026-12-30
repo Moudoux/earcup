@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use earcup::backup::{Backup, differences, ensure, latest};
 use earcup::change::{
-    Changed, NoiseSetting, set_levels, set_noise_button, set_noise_control, set_preset,
+    Changed, NoiseSetting, set_dsee, set_levels, set_noise_button, set_noise_control, set_preset,
 };
 use earcup::frame::{ACK, Decoder, Frame};
 use earcup::readout::{Bytes, Readout, Replies, identify, read};
@@ -167,6 +167,7 @@ impl Link for &mut FakeHeadset {
                             frame.payload[..],
                             [0x68, 0x17, 1, 0..=1, 0..=1, 0..=1, 0..=20]
                                 | [0x68, 0x30, 1..=4]
+                                | [0xe8, 0x01, 0..=1]
                                 | [0x58, 0x00, 0x00 | 0x10..=0x17 | 0xa0..=0xa2, 0]
                                 | [
                                     0x58,
@@ -861,4 +862,63 @@ fn levels_that_did_not_stick_are_an_error() {
         error.contains("it has Manual (Clear Bass +10, 400 Hz +10"),
         "{error}"
     );
+}
+
+fn switch_dsee(headset: &mut FakeHeadset, on: bool) -> anyhow::Result<Changed<bool>> {
+    headset.expected = 0;
+    let short = Duration::from_millis(20);
+    let mut session = Session::new(headset).with_waits(short, short);
+    let functions = identify(&mut session)?.functions;
+    set_dsee(&mut session, &functions, on)
+}
+
+#[test]
+fn switches_dsee_off_and_on() {
+    let before = read_from(&mut FakeHeadset::new(XM5)).unwrap();
+    for on_change in [OnChange::Make, OnChange::MakeSilently] {
+        for chatty in [false, true] {
+            let mut headset = FakeHeadset::new(XM5);
+            (headset.changes, headset.chatty) = (Some(on_change), chatty);
+            let changed = switch_dsee(&mut headset, false).unwrap();
+            assert_eq!((changed.before, changed.after), (true, false));
+            assert_eq!(headset.changed, [unhex("e8 01 00")]);
+            assert_eq!(headset.acks, headset.sent, "every message gets one ACK");
+
+            headset.expected = 0;
+            let after = read_from(&mut headset).unwrap();
+            let expected = ("DSEE".to_owned(), "on".to_owned(), "off".to_owned());
+            assert_eq!(differences(&before.replies, &after.replies), [expected]);
+
+            switch_dsee(&mut headset, true).unwrap();
+            assert_eq!(headset.changed[1..], [unhex("e8 01 01")]);
+            headset.expected = 0;
+            let after = read_from(&mut headset).unwrap();
+            assert_eq!(differences(&before.replies, &after.replies), []);
+        }
+    }
+}
+
+/// The fake fails the test if any change is sent here.
+#[test]
+fn dsee_is_not_sent_without_need_or_knowledge() {
+    let changed = switch_dsee(&mut FakeHeadset::new(XM5), true).unwrap();
+    assert_eq!((changed.before, changed.after), (true, true));
+
+    let mut odd = FakeHeadset::new(XM5).with(&[0xe6, 0x01], Some(&unhex("e7 01 02")));
+    let error = switch_dsee(&mut odd, false).unwrap_err().to_string();
+    assert!(error.starts_with("nothing changed: "), "{error}");
+    assert!(error.contains("e7 01 02"), "{error}");
+
+    let recording = XM5.replace(" e2 0f ", " 15 0f ");
+    let error = switch_dsee(&mut FakeHeadset::new(&recording), false).unwrap_err();
+    assert!(error.to_string().contains("can't change"), "{error}");
+}
+
+#[test]
+fn dsee_that_did_not_stick_is_an_error() {
+    let mut headset = FakeHeadset::new(XM5);
+    headset.changes = Some(OnChange::Ignore);
+    let error = switch_dsee(&mut headset, false).unwrap_err().to_string();
+    let expected = "the headset didn't keep the change: asked for off, but it has on";
+    assert_eq!(error, expected);
 }

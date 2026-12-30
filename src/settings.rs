@@ -172,7 +172,7 @@ fn on_is_zero(byte: u8) -> Option<bool> {
     }
 }
 
-fn on_is_one(byte: u8) -> Option<bool> {
+pub(crate) fn on_is_one(byte: u8) -> Option<bool> {
     on_is_zero(byte).map(|on| !on)
 }
 
