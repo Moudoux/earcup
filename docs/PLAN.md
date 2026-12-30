@@ -102,7 +102,7 @@ marked yes have been sent to an XM5 and stuck. Sources: mos9527 (`HeadphonesV2.c
 | Yes to a question, `0a` and `0c` only | `98 00 M 01` | mos9527 | yes, `0a`; `0c` wasn't asked |
 | Multipoint | `d8 dN 00 V`, N found by name | mos9527; the layout in both | |
 | Voice guidance (table 2) | `48 01 V` | both | yes |
-| Connection priority | `e8 00 V` | mos9527 | |
+| Connection priority | `e8 00 V`, V 0 or 1 | mos9527 | yes |
 | Auto power off | `28 05 V W` | W differs: mos9527 always 0, Gadgetbridge V for times, else 0 | |
 
 **Never:** factory reset, firmware, power off, pairing, playback. **Left out:** quick access (values unknown) and voice
@@ -203,6 +203,21 @@ on stderr, and doesn't put it back by itself, because it can't know what it was.
 own. Measured on the XM5, from none, with the touch panel on and after `94 00 00`: no question, `f9 04 30`, and it reads
 back the same. Not tried without `94 00 00`, nor with the touch panel off. The other values aren't on the list.
 
+**Connection priority** (measured on the XM5, to stable connection and back), `e8 00 V`, 0 = sound quality, 1 = stable
+connection: `earcup set connection-priority sound-quality|stable-connection`. The third value, 2, is a low latency beta
+(source) and isn't sent. Only for function `e1`: headsets with `e3` or `e7` have a message of their own, which mos9527
+prefers. The XM5 announces it as `e9 00 V` and reads back the same, and no other setting changes.
+
+- **It changes the codec under a running connection.** With LDAC in use, the XM5 went to AAC and refused LDAC: BlueZ logged
+  a rejected `SET_CONFIGURATION`, and PipeWire couldn't switch and fell back to the call profile (mSBC). In the 15 s or so
+  before it was undone, PipeWire didn't find its way back to a music codec; whether it would have isn't known.
+- **It also resets the settings connection.** Two of the four connections in that time ended with "connection reset by
+  peer". The change itself was read back before that.
+- **Back to sound quality** brought LDAC back on both sides within 15 s, without reconnecting.
+- **No question came,** without `94 00 00`. mos9527 lists several that fit: `00`, `76` and `77` (it disconnects), `1c` (sound
+  quality first) and `71` (sound quality with two devices connected). earcup answers none of them; one that comes is an
+  error.
+
 **Voice guidance** (measured on the XM5, off and back), `48 01 V` in table 2, **0 = on**, for function `41` or `42` of that
 table: `earcup set voice-guidance on|off`. It is the only change in table 2, and the list has the table in it: `48 01` in
 table 1 doesn't compile. The XM5 asks nothing, announces it as `49 01 V`, without the language, and reads back `47 01 V L`.
@@ -215,7 +230,7 @@ after it, which mos9527 describes too, is recognised as well. Tried without `94 
 1. **Reading and backups** (0.1). Done, except trying it on an XM6.
 2. **Changing settings**, as in section 4. Done on the XM5: the noise control mode, ambient level, focus on
    voice, noise button, equaliser, DSEE, Speak-to-Chat, pause when removed, touch panel, the phone's own voice
-   assistant and voice guidance. Then connection priority, auto power off and multipoint.
+   assistant, voice guidance and connection priority. Then auto power off and multipoint.
 3. **Restore** from a backup: show the differences, ask, then write only those.
 4. **KDE.** Not designed. Likely a Plasma widget that runs `earcup --json`. A daemon only if it has to follow changes
    live (the headset does send notifications while connected).
@@ -227,6 +242,7 @@ after it, which mos9527 describes too, is recognised as well. Tried without `94 
 - Whether the ambient level can be changed while noise control is off (unknown; refused for now).
 - Whether multipoint can be switched at all. A WF-LC900 wants an answer to an alert first (source: mos9527, pull request
   64). On a LinkBuds S no write stuck, not even with alerts on (source: mos9527, issue 74).
+- Whether the computer gets back to a music codec by itself after a change to stable connection (undone after about 15 s).
 - How two apps get along: what happens when Sony's app is connected at the same time (unknown).
 - Whether the levels can be read right after the ACK, without waiting 2 s for an announcement that doesn't come (not
   tried).

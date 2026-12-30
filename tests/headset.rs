@@ -10,15 +10,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use earcup::backup::{Backup, differences, ensure, latest};
 use earcup::change::{
-    Changed, ChatOption, ChatOptions, NoiseSetting, set_chat_option, set_dsee, set_levels,
-    set_noise_button, set_noise_control, set_pause_when_removed, set_phone_assistant, set_preset,
-    set_speak_to_chat, set_touch_panel, set_voice_guidance,
+    Changed, ChatOption, ChatOptions, NoiseSetting, set_chat_option, set_connection_priority,
+    set_dsee, set_levels, set_noise_button, set_noise_control, set_pause_when_removed,
+    set_phone_assistant, set_preset, set_speak_to_chat, set_touch_panel, set_voice_guidance,
 };
 use earcup::frame::{ACK, Decoder, Frame};
 use earcup::readout::{Bytes, Functions, Readout, Replies, identify, read};
 use earcup::session::{Link, Session};
 use earcup::settings::{
-    Equalizer, NoiseButton, NoiseControl, NoiseMode, Preset, Sensitivity, Settings, Timeout, rows,
+    Equalizer, NoiseButton, NoiseControl, NoiseMode, Preset, Priority, Sensitivity, Settings,
+    Timeout, rows,
 };
 
 const XM5: &str = include_str!("data/wh-1000xm5-2.3.1.txt");
@@ -71,6 +72,8 @@ enum OnChange {
     Ask,
     /// Ask whether it may reconnect, which gets no answer.
     AskToReconnect,
+    /// Ask this about any change, which gets no answer.
+    AskThis(u8),
     /// Make it, and switch the mode too, as if the button was pressed meanwhile.
     MakeAndSwitchMode,
     /// Make it, but voice guidance comes back in another language.
@@ -127,6 +130,11 @@ impl FakeHeadset {
             let (asked, held) = self.held.take().expect("an answer needs a question");
             assert_eq!(message, asked, "an answer to another question");
             self.apply(0x0c, &held);
+            return;
+        }
+        if let Some(OnChange::AskThis(message)) = self.changes {
+            self.held = Some((message, change.to_vec()));
+            self.say(0x0c, &[0x99, 0x00, message, 1]);
             return;
         }
         if let Some(on_change @ (OnChange::Ask | OnChange::AskToReconnect)) = self.changes {
@@ -248,7 +256,7 @@ impl Link for &mut FakeHeadset {
                                     | [0x94, 0x00, 0]
                                     | [0x98, 0x00, 0x0a | 0x0c, 1]
                                     | [0xd8, 0xd1..=0xd4, 0, 0..=1]
-                                    | [0xe8, 0x01, 0..=1]
+                                    | [0xe8, 0x00..=0x01, 0..=1]
                                     | [0xf8, 0x01, 0..=1]
                                     | [0xf8, 0x04, 0x30]
                                     | [0xf8, 0x0c, 0..=1, 1]
@@ -1387,5 +1395,85 @@ fn voice_guidance_that_did_not_stick_or_changed_language_is_an_error() {
             "the headset didn't keep the change: asked for off (language 01), but it has {has}"
         );
         assert_eq!(error, expected);
+    }
+}
+
+fn prioritise(
+    headset: &mut FakeHeadset,
+    priority: Priority,
+) -> anyhow::Result<Changed<&'static str>> {
+    connected(headset, |session, functions| {
+        set_connection_priority(session, functions, priority)
+    })
+}
+
+#[test]
+fn changes_the_connection_priority_and_back() {
+    let before = read_from(&mut FakeHeadset::new(XM5)).unwrap();
+    for on_change in [OnChange::Make, OnChange::MakeSilently] {
+        for chatty in [false, true] {
+            let mut headset = FakeHeadset::new(XM5);
+            (headset.changes, headset.chatty) = (Some(on_change), chatty);
+            let changed = prioritise(&mut headset, Priority::StableConnection).unwrap();
+            assert_eq!(
+                (changed.before, changed.after),
+                ("sound quality", "stable connection")
+            );
+            headset.expected = 0;
+            let after = read_from(&mut headset).unwrap();
+            let expected = ["Connection priority", "sound quality", "stable connection"];
+            assert_eq!(
+                differences(&before.replies, &after.replies),
+                [expected.map(str::to_owned).into()]
+            );
+
+            prioritise(&mut headset, Priority::SoundQuality).unwrap();
+            assert_eq!(headset.changed, [unhex("e8 00 01"), unhex("e8 00 00")]);
+            headset.expected = 0;
+            let after = read_from(&mut headset).unwrap();
+            assert_eq!(differences(&before.replies, &after.replies), []);
+            assert_eq!(headset.acks, headset.sent, "every message gets one ACK");
+        }
+    }
+}
+
+#[test]
+fn the_connection_priority_needs_a_known_state_and_has_to_stick() {
+    // The fake fails the test if any change is sent in these.
+    let changed = prioritise(&mut FakeHeadset::new(XM5), Priority::SoundQuality).unwrap();
+    assert_eq!(changed.before, changed.after);
+    let mut odd = FakeHeadset::new(XM5).with(&[0xe6, 0x00], Some(&unhex("e7 00 05")));
+    let error = prioritise(&mut odd, Priority::StableConnection).unwrap_err();
+    assert!(error.to_string().contains("e7 00 05"), "{error}");
+    // Without the function, and with those that have another message for it.
+    for (old, new) in [
+        (" e1 0d ", " 15 0d "),
+        (" f4 14 ", " e3 14 "),
+        (" f4 14 ", " e7 14 "),
+    ] {
+        let recording = XM5.replace(old, new);
+        let mut other = FakeHeadset::new(&recording);
+        let error = prioritise(&mut other, Priority::StableConnection).unwrap_err();
+        assert!(error.to_string().contains("can't change"), "{error}");
+    }
+
+    let mut headset = FakeHeadset::new(XM5);
+    headset.changes = Some(OnChange::Ignore);
+    let error = prioritise(&mut headset, Priority::StableConnection).unwrap_err();
+    let expected = "the headset didn't keep the change: asked for stable connection, but it has \
+                    sound quality";
+    assert_eq!(error.to_string(), expected);
+}
+
+/// About a disconnection, sound quality first, and the same with two devices connected.
+#[test]
+fn questions_about_the_connection_priority_get_no_answer() {
+    for message in [0x00, 0x1c, 0x71] {
+        let mut headset = FakeHeadset::new(XM5);
+        headset.changes = Some(OnChange::AskThis(message));
+        let error = prioritise(&mut headset, Priority::StableConnection).unwrap_err();
+        let expected = format!("asks for a confirmation first (alert {message:02x}, type 01)");
+        assert!(error.to_string().contains(&expected), "{error}");
+        assert_eq!(headset.changed, [unhex("e8 00 01")]);
     }
 }

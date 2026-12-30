@@ -8,15 +8,15 @@ use std::str::FromStr;
 use anyhow::{Context, Result, bail};
 
 use crate::query::{
-    DSEE, EQ, EQ_BANDS, EQ_CAPABILITY, GENERAL, Item, NOISE_BUTTON, NOISE_CONTROL,
-    PAUSE_WHEN_REMOVED, SPEAK_TO_CHAT, SPEAK_TO_CHAT_CONFIG, Table, VOICE_ASSISTANT,
+    CONNECTION_PRIORITY, DSEE, EQ, EQ_BANDS, EQ_CAPABILITY, GENERAL, Item, NOISE_BUTTON,
+    NOISE_CONTROL, PAUSE_WHEN_REMOVED, SPEAK_TO_CHAT, SPEAK_TO_CHAT_CONFIG, Table, VOICE_ASSISTANT,
     VOICE_GUIDANCE,
 };
 use crate::readout::{Functions, to_hex};
 use crate::session::{Alert, Link, Session};
 use crate::settings::{
-    self, EqBand, EqLayout, Equalizer, NoiseButton, NoiseControl, NoiseMode, Preset, Sensitivity,
-    Timeout,
+    self, EqBand, EqLayout, Equalizer, NoiseButton, NoiseControl, NoiseMode, Preset, Priority,
+    Sensitivity, Timeout,
 };
 
 /// The list, as table, command and subject. `docs/PLAN.md` has the ones agreed for later.
@@ -30,6 +30,7 @@ const fn is_allowed(table: Table, command: u8, subject: u8) -> bool {
                 | (0x94, 0x00) // asking before some changes
                 | (0x98, 0x00) // yes, for the touch panel only
                 | (0xd8, 0xd1..=0xd4) // general settings, for the touch panel only
+                | (0xe8, 0x00) // connection priority
                 | (0xe8, 0x01) // DSEE
                 | (0xf8, 0x01) // pause when removed
                 | (0xf8, 0x04) // voice assistant, the phone's own only
@@ -117,6 +118,10 @@ impl Change {
 
     fn dsee(on: bool) -> Self {
         Self::new::<0xe8, 0x01>(&[u8::from(on)])
+    }
+
+    fn connection_priority(wanted: Priority) -> Self {
+        Self::new::<0xe8, 0x00>(&[wanted as u8])
     }
 
     /// 0 is on. The last value is a preview mode, off in both sources.
@@ -468,6 +473,25 @@ pub fn set_dsee<L: Link>(
     switch(session, functions, &DSEE, decode_dsee, &change, on)
 }
 
+/// Puts the sound quality or a stable connection first, and reads it back.
+///
+/// If the headset asks a question about it, that is an error: it gets no answer.
+pub fn set_connection_priority<L: Link>(
+    session: &mut Session<L>,
+    functions: &Functions,
+    priority: Priority,
+) -> Result<Changed<&'static str>> {
+    let item = &CONNECTION_PRIORITY;
+    let before = current(session, functions, item, decode_priority)?;
+    let change = Change::connection_priority(priority);
+    let wanted = settings::connection_priority(priority as u8).context("no such priority")?;
+    if wanted == before {
+        let after = before;
+        return Ok(Changed { before, after });
+    }
+    make(session, item, decode_priority, &change, before, wanted)
+}
+
 /// Switches Speak-to-Chat on or off, and reads it back.
 pub fn set_speak_to_chat<L: Link>(
     session: &mut Session<L>,
@@ -725,6 +749,14 @@ fn decode_dsee(reply: &[u8]) -> Option<OnOff> {
     }
 }
 
+/// The reply to [`CONNECTION_PRIORITY`], likewise.
+fn decode_priority(reply: &[u8]) -> Option<&'static str> {
+    match *reply {
+        [0xe7, 0x00, value] => settings::connection_priority(value),
+        _ => None,
+    }
+}
+
 /// The reply to [`SPEAK_TO_CHAT`], likewise. The last value is the preview mode.
 fn decode_speak_to_chat(reply: &[u8]) -> Option<OnOff> {
     match *reply {
@@ -797,6 +829,7 @@ mod tests {
                 (0xd8, 0xd2),
                 (0xd8, 0xd3),
                 (0xd8, 0xd4),
+                (0xe8, 0x00),
                 (0xe8, 0x01),
                 (0xf8, 0x01),
                 (0xf8, 0x04),
@@ -892,6 +925,30 @@ mod tests {
     }
 
     #[test]
+    fn connection_priority_messages_read_back_the_same() {
+        for (priority, value, name) in [
+            (Priority::SoundQuality, 0, "sound quality"),
+            (Priority::StableConnection, 1, "stable connection"),
+        ] {
+            let change = Change::connection_priority(priority);
+            assert_eq!(change.payload(), [0xe8, 0x00, value]);
+            assert_eq!(decode_priority(&[0xe7, 0x00, value]), Some(name));
+            assert!(change.is_announced_by(0x0c, &[0xe9, 0x00, value]));
+            assert!(!change.is_announced_by(0x0c, &[0xe9, 0x00, 1 - value]));
+            // DSEE.
+            assert!(!change.is_announced_by(0x0c, &[0xe9, 0x01, value]));
+        }
+        for unknown in [
+            &[0xe7, 0x00, 3][..],
+            &[0xe7, 0x00],
+            &[0xe7, 0x00, 1, 0],
+            &[0xe7, 0x01, 1],
+        ] {
+            assert_eq!(decode_priority(unknown), None, "{unknown:02x?}");
+        }
+    }
+
+    #[test]
     fn speak_to_chat_messages_read_back_the_same() {
         for (on, value) in [(true, 0), (false, 1)] {
             let change = Change::speak_to_chat(on);
@@ -971,6 +1028,11 @@ mod tests {
                     (Change::alerts(), None),
                     (Change::phone_assistant(), None),
                     (Change::voice_guidance(false), None),
+                    (Change::connection_priority(Priority::SoundQuality), None),
+                    (
+                        Change::connection_priority(Priority::StableConnection),
+                        None,
+                    ),
                 ] {
                     let answer = change.answer_to(alert);
                     if kind == 1 && expected == Some(message) {

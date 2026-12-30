@@ -16,7 +16,7 @@ use earcup::query::Table;
 use earcup::readout;
 use earcup::session::Session;
 use earcup::settings::{
-    Equalizer, NoiseButton, NoiseMode, Sensitivity, Settings, Timeout, rows, signed,
+    Equalizer, NoiseButton, NoiseMode, Priority, Sensitivity, Settings, Timeout, rows, signed,
 };
 
 /// Read, back up and change the settings of Sony WH-1000XM headphones.
@@ -97,6 +97,8 @@ enum Setting {
     },
     /// Sony's upscaling of compressed music
     Dsee { state: Switch },
+    /// What comes first when the connection is poor. Changes the codec and interrupts the sound
+    ConnectionPriority { priority: Priority },
     /// Pause the music and let sound in when you start talking
     SpeakToChat { state: Switch },
     /// How easily Speak-to-Chat takes a sound for your voice
@@ -295,6 +297,15 @@ fn run(cli: &Cli) -> Result<(String, ExitCode)> {
                     let on = matches!(state, Switch::On);
                     let changed = change::set_dsee(&mut session, functions, on)?;
                     ("dsee", "DSEE", values(changed)?)
+                }
+                Setting::ConnectionPriority { priority } => {
+                    let changed =
+                        change::set_connection_priority(&mut session, functions, *priority)?;
+                    (
+                        "connection_priority",
+                        "Connection priority",
+                        values(changed)?,
+                    )
                 }
                 Setting::SpeakToChat { state } => {
                     let on = matches!(state, Switch::On);

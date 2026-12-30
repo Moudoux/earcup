@@ -138,6 +138,15 @@ pub const NOISE_BUTTON: Item =
 /// DSEE, Sony's upscaling of compressed music.
 pub const DSEE: Item = Item::setting("dsee", &[0xe2], Query::new(Table::One, 0xe6, 0x01));
 
+/// Whether the sound quality or a stable connection comes first. `e3` and `e7` have messages of
+/// their own.
+pub const CONNECTION_PRIORITY: Item = Item::setting(
+    "connection_priority",
+    &[0xe1],
+    Query::new(Table::One, 0xe6, 0x00),
+)
+.unless(&[0xe3, 0xe7]);
+
 /// Speak-to-Chat, which pauses the music while you talk. Its options are a message of their own.
 pub const SPEAK_TO_CHAT: Item =
     Item::setting("speak_to_chat", &[0xfc], Query::new(Table::One, 0xf6, 0x0c));
@@ -255,8 +264,8 @@ pub const ITEMS: &[Item] = {
         EQ_BANDS,
         EQ,
         DSEE,
-        Item::setting("connection_priority", &[0xe3], Query::new(One, 0xe6, 0x02)),
-        Item::setting("connection_priority", &[0xe1], Query::new(One, 0xe6, 0x00)).unless(&[0xe3]),
+        Item::setting("connection_priority", &[0xe3], Query::new(One, 0xe6, 0x02)).unless(&[0xe7]),
+        CONNECTION_PRIORITY,
         SPEAK_TO_CHAT,
         SPEAK_TO_CHAT_CONFIG,
         PAUSE_WHEN_REMOVED,

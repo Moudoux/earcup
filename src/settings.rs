@@ -531,7 +531,17 @@ pub(crate) fn presets(capability: &[u8]) -> Option<Vec<Preset>> {
     rest.is_empty().then_some(presets)
 }
 
-fn connection_priority(byte: u8) -> Option<&'static str> {
+/// What comes first when the connection is poor. The numbers are the headset's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[repr(u8)]
+pub enum Priority {
+    /// The best codec, such as LDAC
+    SoundQuality = 0,
+    /// Fewer dropouts
+    StableConnection = 1,
+}
+
+pub(crate) fn connection_priority(byte: u8) -> Option<&'static str> {
     Some(match byte {
         0 => "sound quality",
         1 => "stable connection",
