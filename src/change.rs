@@ -7,11 +7,15 @@ use std::str::FromStr;
 
 use anyhow::{Context, Result, bail};
 
-use crate::query::{DSEE, EQ, EQ_BANDS, EQ_CAPABILITY, Item, NOISE_BUTTON, NOISE_CONTROL, Table};
+use crate::query::{
+    DSEE, EQ, EQ_BANDS, EQ_CAPABILITY, Item, NOISE_BUTTON, NOISE_CONTROL, SPEAK_TO_CHAT,
+    SPEAK_TO_CHAT_CONFIG, Table,
+};
 use crate::readout::{Functions, to_hex};
 use crate::session::{Link, Session};
 use crate::settings::{
-    self, EqBand, EqLayout, Equalizer, NoiseButton, NoiseControl, NoiseMode, Preset,
+    self, EqBand, EqLayout, Equalizer, NoiseButton, NoiseControl, NoiseMode, Preset, Sensitivity,
+    Timeout,
 };
 
 /// The list, as command and subject in table 1. `docs/PLAN.md` has the ones agreed for later.
@@ -22,6 +26,8 @@ const fn is_allowed(command: u8, subject: u8) -> bool {
             | (0x68, 0x17) // noise control
             | (0x68, 0x30) // noise button
             | (0xe8, 0x01) // DSEE
+            | (0xf8, 0x0c) // Speak-to-Chat
+            | (0xfc, 0x0c) // its options
     )
 }
 
@@ -85,6 +91,15 @@ impl Change {
 
     fn dsee(on: bool) -> Self {
         Self::new::<0xe8, 0x01>(&[u8::from(on)])
+    }
+
+    /// 0 is on. The last value is a preview mode, off in both sources.
+    fn speak_to_chat(on: bool) -> Self {
+        Self::new::<0xf8, 0x0c>(&[u8::from(!on), 1])
+    }
+
+    fn chat_options(wanted: ChatOptions) -> Self {
+        Self::new::<0xfc, 0x0c>(&[wanted.sensitivity as u8, wanted.timeout as u8])
     }
 
     pub const fn table(&self) -> Table {
@@ -165,6 +180,30 @@ impl Display for OnOff {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str(if self.0 { "on" } else { "off" })
     }
+}
+
+/// The options of Speak-to-Chat. The headset takes them only together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChatOptions {
+    pub sensitivity: Sensitivity,
+    pub timeout: Timeout,
+}
+
+impl Display for ChatOptions {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let Self {
+            sensitivity,
+            timeout,
+        } = self;
+        write!(f, "sensitivity {sensitivity}, timeout {timeout}")
+    }
+}
+
+/// One of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatOption {
+    Sensitivity(Sensitivity),
+    Timeout(Timeout),
 }
 
 /// The settings before and after a change. They are the same if there was nothing to change.
@@ -338,14 +377,64 @@ pub fn set_dsee<L: Link>(
     functions: &Functions,
     on: bool,
 ) -> Result<Changed<bool>> {
-    let before = current(session, functions, &DSEE, decode_dsee)?;
+    let change = Change::dsee(on);
+    switch(session, functions, &DSEE, decode_dsee, &change, on)
+}
+
+/// Switches Speak-to-Chat on or off, and reads it back.
+pub fn set_speak_to_chat<L: Link>(
+    session: &mut Session<L>,
+    functions: &Functions,
+    on: bool,
+) -> Result<Changed<bool>> {
+    let change = Change::speak_to_chat(on);
+    switch(
+        session,
+        functions,
+        &SPEAK_TO_CHAT,
+        decode_speak_to_chat,
+        &change,
+        on,
+    )
+}
+
+/// Changes one option of Speak-to-Chat, leaves the other alone, and reads them back.
+pub fn set_chat_option<L: Link>(
+    session: &mut Session<L>,
+    functions: &Functions,
+    option: ChatOption,
+) -> Result<Changed<ChatOptions>> {
+    let item = &SPEAK_TO_CHAT_CONFIG;
+    let before = current(session, functions, item, decode_chat_options)?;
+    let mut wanted = before;
+    match option {
+        ChatOption::Sensitivity(sensitivity) => wanted.sensitivity = sensitivity,
+        ChatOption::Timeout(timeout) => wanted.timeout = timeout,
+    }
+    if wanted == before {
+        let after = before;
+        return Ok(Changed { before, after });
+    }
+    let change = Change::chat_options(wanted);
+    make(session, item, decode_chat_options, &change, before, wanted)
+}
+
+/// Makes a change that switches something on or off, unless it already is.
+fn switch<L: Link>(
+    session: &mut Session<L>,
+    functions: &Functions,
+    item: &Item,
+    decode: impl Fn(&[u8]) -> Option<OnOff>,
+    change: &Change,
+    on: bool,
+) -> Result<Changed<bool>> {
+    let before = current(session, functions, item, &decode)?;
     let wanted = OnOff(on);
     let changed = if wanted == before {
         let after = before;
         Changed { before, after }
     } else {
-        let change = Change::dsee(on);
-        make(session, &DSEE, decode_dsee, &change, before, wanted)?
+        make(session, item, decode, change, before, wanted)?
     };
     Ok(changed.map(|state| state.0))
 }
@@ -428,6 +517,25 @@ fn decode_dsee(reply: &[u8]) -> Option<OnOff> {
     }
 }
 
+/// The reply to [`SPEAK_TO_CHAT`], likewise. The last value is the preview mode.
+fn decode_speak_to_chat(reply: &[u8]) -> Option<OnOff> {
+    match *reply {
+        [0xf7, 0x0c, value, 0..=1] => settings::on_is_zero(value).map(OnOff),
+        _ => None,
+    }
+}
+
+/// The reply to [`SPEAK_TO_CHAT_CONFIG`], likewise.
+fn decode_chat_options(reply: &[u8]) -> Option<ChatOptions> {
+    match *reply {
+        [0xfb, 0x0c, sensitivity, timeout] => Some(ChatOptions {
+            sensitivity: settings::sensitivity(sensitivity)?,
+            timeout: settings::timeout(timeout)?,
+        }),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -436,7 +544,14 @@ mod tests {
     fn only_the_list_is_allowed() {
         for command in 0..=255 {
             for subject in 0..=255 {
-                let listed = [(0x58, 0x00), (0x68, 0x17), (0x68, 0x30), (0xe8, 0x01)];
+                let listed = [
+                    (0x58, 0x00),
+                    (0x68, 0x17),
+                    (0x68, 0x30),
+                    (0xe8, 0x01),
+                    (0xf8, 0x0c),
+                    (0xfc, 0x0c),
+                ];
                 let listed = listed.contains(&(command, subject));
                 assert_eq!(
                     is_allowed(command, subject),
@@ -520,6 +635,46 @@ mod tests {
             &[0xe7, 0x00, 1],
         ] {
             assert_eq!(decode_dsee(unknown), None, "{unknown:02x?}");
+        }
+    }
+
+    #[test]
+    fn speak_to_chat_messages_read_back_the_same() {
+        for (on, value) in [(true, 0), (false, 1)] {
+            let change = Change::speak_to_chat(on);
+            assert_eq!(change.payload(), [0xf8, 0x0c, value, 1]);
+            assert!(change.is_announced_by(0x0c, &[0xf9, 0x0c, value, 1]));
+            for preview in [0, 1] {
+                let reply = [0xf7, 0x0c, value, preview];
+                assert_eq!(decode_speak_to_chat(&reply), Some(OnOff(on)));
+            }
+        }
+        for unknown in [
+            &[0xf7, 0x0c, 2, 1][..],
+            &[0xf7, 0x0c, 1, 2],
+            &[0xf7, 0x0c, 1],
+            &[0xf7, 0x01, 1, 1],
+        ] {
+            assert_eq!(decode_speak_to_chat(unknown), None, "{unknown:02x?}");
+        }
+    }
+
+    #[test]
+    fn chat_options_messages_read_back_the_same() {
+        for sensitivity in 0..=2 {
+            for timeout in 0..=3 {
+                let options = decode_chat_options(&[0xfb, 0x0c, sensitivity, timeout]).unwrap();
+                let change = Change::chat_options(options);
+                assert_eq!(change.payload(), [0xfc, 0x0c, sensitivity, timeout]);
+            }
+        }
+        for unknown in [
+            &[0xfb, 0x0c, 3, 0][..],
+            &[0xfb, 0x0c, 0, 4],
+            &[0xfb, 0x0c, 0],
+            &[0xfb, 0x0c, 0, 0, 0],
+        ] {
+            assert_eq!(decode_chat_options(unknown), None, "{unknown:02x?}");
         }
     }
 

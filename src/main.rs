@@ -10,12 +10,14 @@ use serde_json::json;
 
 use earcup::backup::{self, Backup};
 use earcup::bluetooth::{Address, Rfcomm, connected_devices, service_channel};
-use earcup::change::{self, AmbientLevel, BandLevel, Changed, NoiseSetting};
+use earcup::change::{self, AmbientLevel, BandLevel, Changed, ChatOption, NoiseSetting};
 use earcup::functions;
 use earcup::query::Table;
 use earcup::readout;
 use earcup::session::Session;
-use earcup::settings::{Equalizer, NoiseButton, NoiseMode, Settings, rows, signed};
+use earcup::settings::{
+    Equalizer, NoiseButton, NoiseMode, Sensitivity, Settings, Timeout, rows, signed,
+};
 
 /// Read, back up and change the settings of Sony WH-1000XM headphones.
 ///
@@ -95,6 +97,12 @@ enum Setting {
     },
     /// Sony's upscaling of compressed music
     Dsee { state: Switch },
+    /// Pause the music and let sound in when you start talking
+    SpeakToChat { state: Switch },
+    /// How easily Speak-to-Chat takes a sound for your voice
+    SpeakToChatSensitivity { sensitivity: Sensitivity },
+    /// How long after you stop talking the music comes back
+    SpeakToChatTimeout { timeout: Timeout },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -273,6 +281,29 @@ fn run(cli: &Cli) -> Result<(String, ExitCode)> {
                     let on = matches!(state, Switch::On);
                     let changed = change::set_dsee(&mut session, functions, on)?;
                     ("dsee", "DSEE", values(changed)?)
+                }
+                Setting::SpeakToChat { state } => {
+                    let on = matches!(state, Switch::On);
+                    let changed = change::set_speak_to_chat(&mut session, functions, on)?;
+                    ("speak_to_chat.on", "Speak-to-Chat", values(changed)?)
+                }
+                Setting::SpeakToChatSensitivity { sensitivity } => {
+                    let option = ChatOption::Sensitivity(*sensitivity);
+                    let changed = change::set_chat_option(&mut session, functions, option)?;
+                    (
+                        "speak_to_chat.sensitivity",
+                        "Speak-to-Chat sensitivity",
+                        values(changed.map(|options| options.sensitivity))?,
+                    )
+                }
+                Setting::SpeakToChatTimeout { timeout } => {
+                    let option = ChatOption::Timeout(*timeout);
+                    let changed = change::set_chat_option(&mut session, functions, option)?;
+                    (
+                        "speak_to_chat.timeout",
+                        "Speak-to-Chat timeout",
+                        values(changed.map(|options| options.timeout))?,
+                    )
                 }
             };
             let (old, new) = (changed.before, changed.after);

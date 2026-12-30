@@ -28,8 +28,8 @@ earcup asks the headphones for their settings over Bluetooth and prints them. It
 later what changed.
 
 It can also change the noise control (the mode, the ambient sound level, focus on voice and what the button does), the
-equaliser (the preset, and the levels of Manual and Custom) and DSEE. The other settings are read-only for now; changing
-them comes one at a time.
+equaliser (the preset, and the levels of Manual and Custom), DSEE and Speak-to-Chat. The other settings are read-only for
+now; changing them comes one at a time.
 
 ```console
 $ earcup
@@ -74,6 +74,9 @@ Pair and connect the headphones as usual, then:
 | `earcup set equaliser PRESET` | Chooses a preset, such as `bright`, `bass-boost`, `manual` or `off` |
 | `earcup set equaliser-levels BAND=LEVEL...` | Changes levels, such as `400=3 clear-bass=-2`. Only while Manual or a Custom preset is on |
 | `earcup set dsee on\|off` | Switches DSEE, Sony's upscaling of compressed music |
+| `earcup set speak-to-chat on\|off` | Switches Speak-to-Chat, which pauses the music when you start talking |
+| `earcup set speak-to-chat-sensitivity LEVEL` | How easily it takes a sound for your voice: `auto`, `high` or `low` |
+| `earcup set speak-to-chat-timeout TIME` | How long after you stop talking the music comes back: `short`, `standard`, `long` or `never` |
 | `earcup features` | Lists the functions the headphones say they have |
 
 | Option | What it does |

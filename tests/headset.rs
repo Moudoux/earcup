@@ -10,12 +10,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use earcup::backup::{Backup, differences, ensure, latest};
 use earcup::change::{
-    Changed, NoiseSetting, set_dsee, set_levels, set_noise_button, set_noise_control, set_preset,
+    Changed, ChatOption, ChatOptions, NoiseSetting, set_chat_option, set_dsee, set_levels,
+    set_noise_button, set_noise_control, set_preset, set_speak_to_chat,
 };
 use earcup::frame::{ACK, Decoder, Frame};
 use earcup::readout::{Bytes, Readout, Replies, identify, read};
 use earcup::session::{Link, Session};
-use earcup::settings::{Equalizer, NoiseButton, NoiseControl, NoiseMode, Preset, Settings, rows};
+use earcup::settings::{
+    Equalizer, NoiseButton, NoiseControl, NoiseMode, Preset, Sensitivity, Settings, Timeout, rows,
+};
 
 const XM5: &str = include_str!("data/wh-1000xm5-2.3.1.txt");
 
@@ -168,6 +171,8 @@ impl Link for &mut FakeHeadset {
                             [0x68, 0x17, 1, 0..=1, 0..=1, 0..=1, 0..=20]
                                 | [0x68, 0x30, 1..=4]
                                 | [0xe8, 0x01, 0..=1]
+                                | [0xf8, 0x0c, 0..=1, 1]
+                                | [0xfc, 0x0c, 0..=2, 0..=3]
                                 | [0x58, 0x00, 0x00 | 0x10..=0x17 | 0xa0..=0xa2, 0]
                                 | [
                                     0x58,
@@ -921,4 +926,108 @@ fn dsee_that_did_not_stick_is_an_error() {
     let error = switch_dsee(&mut headset, false).unwrap_err().to_string();
     let expected = "the headset didn't keep the change: asked for off, but it has on";
     assert_eq!(error, expected);
+}
+
+fn switch_chat(headset: &mut FakeHeadset, on: bool) -> anyhow::Result<Changed<bool>> {
+    headset.expected = 0;
+    let short = Duration::from_millis(20);
+    let mut session = Session::new(headset).with_waits(short, short);
+    let functions = identify(&mut session)?.functions;
+    set_speak_to_chat(&mut session, &functions, on)
+}
+
+fn chat_option(
+    headset: &mut FakeHeadset,
+    option: ChatOption,
+) -> anyhow::Result<Changed<ChatOptions>> {
+    headset.expected = 0;
+    let short = Duration::from_millis(20);
+    let mut session = Session::new(headset).with_waits(short, short);
+    let functions = identify(&mut session)?.functions;
+    set_chat_option(&mut session, &functions, option)
+}
+
+#[test]
+fn switches_speak_to_chat_and_its_options_and_back() {
+    let before = read_from(&mut FakeHeadset::new(XM5)).unwrap();
+    for on_change in [OnChange::Make, OnChange::MakeSilently] {
+        for chatty in [false, true] {
+            let mut headset = FakeHeadset::new(XM5);
+            (headset.changes, headset.chatty) = (Some(on_change), chatty);
+            let changed = switch_chat(&mut headset, true).unwrap();
+            assert_eq!((changed.before, changed.after), (false, true));
+            for option in [
+                ChatOption::Sensitivity(Sensitivity::Low),
+                ChatOption::Timeout(Timeout::Never),
+            ] {
+                chat_option(&mut headset, option).unwrap();
+            }
+            headset.expected = 0;
+            let after = read_from(&mut headset).unwrap();
+            let expected = [
+                ("Speak-to-Chat", "off", "on"),
+                (
+                    "  Options",
+                    "sensitivity auto, timeout standard",
+                    "sensitivity low, timeout never",
+                ),
+            ];
+            let expected = expected.map(|(a, b, c)| (a.to_owned(), b.to_owned(), c.to_owned()));
+            assert_eq!(differences(&before.replies, &after.replies), expected);
+
+            for option in [
+                ChatOption::Timeout(Timeout::Standard),
+                ChatOption::Sensitivity(Sensitivity::Auto),
+            ] {
+                chat_option(&mut headset, option).unwrap();
+            }
+            switch_chat(&mut headset, false).unwrap();
+            let sent = [
+                "f8 0c 00 01",
+                "fc 0c 02 01",
+                "fc 0c 02 03",
+                "fc 0c 02 01",
+                "fc 0c 00 01",
+                "f8 0c 01 01",
+            ];
+            assert_eq!(headset.changed, sent.map(unhex));
+            headset.expected = 0;
+            let after = read_from(&mut headset).unwrap();
+            assert_eq!(differences(&before.replies, &after.replies), []);
+            assert_eq!(headset.acks, headset.sent, "every message gets one ACK");
+        }
+    }
+}
+
+/// The fake fails the test if any change is sent here.
+#[test]
+fn speak_to_chat_is_not_sent_without_need_or_knowledge() {
+    let auto = ChatOption::Sensitivity(Sensitivity::Auto);
+    let changed = switch_chat(&mut FakeHeadset::new(XM5), false).unwrap();
+    assert_eq!(changed.before, changed.after);
+    let changed = chat_option(&mut FakeHeadset::new(XM5), auto).unwrap();
+    assert_eq!(changed.before, changed.after);
+
+    let mut odd = FakeHeadset::new(XM5).with(&[0xf6, 0x0c], Some(&unhex("f7 0c 02 01")));
+    let error = switch_chat(&mut odd, true).unwrap_err().to_string();
+    assert!(error.contains("f7 0c 02 01"), "{error}");
+    let mut odd = FakeHeadset::new(XM5).with(&[0xfa, 0x0c], Some(&unhex("fb 0c 00 07")));
+    let error = chat_option(&mut odd, ChatOption::Sensitivity(Sensitivity::Low)).unwrap_err();
+    assert!(error.to_string().contains("fb 0c 00 07"), "{error}");
+
+    let recording = XM5.replace(" fc 09 ", " 15 09 ");
+    let error = switch_chat(&mut FakeHeadset::new(&recording), true).unwrap_err();
+    assert!(error.to_string().contains("can't change"), "{error}");
+}
+
+#[test]
+fn speak_to_chat_that_did_not_stick_is_an_error() {
+    let mut headset = FakeHeadset::new(XM5);
+    headset.changes = Some(OnChange::Ignore);
+    let error = switch_chat(&mut headset, true).unwrap_err().to_string();
+    assert!(error.contains("asked for on, but it has off"), "{error}");
+    let error = chat_option(&mut headset, ChatOption::Timeout(Timeout::Long)).unwrap_err();
+    let expected = "the headset didn't keep the change: asked for sensitivity auto, timeout long, \
+                    but it has sensitivity auto, timeout standard";
+    assert_eq!(error.to_string(), expected);
 }

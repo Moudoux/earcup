@@ -93,7 +93,7 @@ marked yes have been sent to an XM5 and stuck. Sources: mos9527 (`HeadphonesV2.c
 | Equaliser preset | `58 00 P 00` | both | yes |
 | Equaliser levels, of Manual and Custom only | `58 00 P N L...` | both | yes |
 | DSEE | `e8 01 V` | both | yes |
-| Speak-to-Chat, its options | `f8 0c V 01`, `fc 0c S T` | both | |
+| Speak-to-Chat, its options | `f8 0c V 01`, `fc 0c S T` | both | yes |
 | Pause when removed | `f8 01 V` | both | |
 | Touch panel, multipoint | `d8 dN 00 V`, N found by name | both | |
 | Voice guidance (table 2) | `48 01 V` | both | |
@@ -147,15 +147,26 @@ Custom, haven't been tried; their numbers are from both sources.
 
 **DSEE** (measured on the XM5 with LDAC, off and back), `e8 01 V`, 1 = on and 0 = off: `earcup set dsee on|off`. Only
 for function `e2`, as in mos9527. The XM5 announces it as `e9 01 V` right after the ACK, the same as in both sources, and
-reads back the new value; no other setting changed. A headset can also say that
-DSEE can't be used right now: `e3 01 S`, asked with `e2 01`, and `e5 01 S` unasked, 0 = usable (source, and mos9527's
-recordings of a WF-LC900, which does that in its listening modes). earcup doesn't ask; reading back is what counts.
+reads back the new value; no other setting changed. A headset can also say that DSEE can't be used right now: `e3 01 S`,
+asked with `e2 01`, and `e5 01 S` unasked, 0 = usable (source, and mos9527's recordings of a WF-LC900, which does that in
+its listening modes). earcup doesn't ask; reading back is what counts.
+
+**Speak-to-Chat** (measured on the XM5: on, sensitivity low, timeout long, each and back), for function `fc`:
+`earcup set speak-to-chat on|off`, `speak-to-chat-sensitivity` and `speak-to-chat-timeout`. The XM5 announces all of it
+(`f9 0c V 01`, `fd 0c S T`, the same values as sent) and reads back the same.
+
+- **The switch,** `f8 0c V 01`, **0 = on**. The last value is a preview mode, which both sources send as off (1), and the
+  XM5 reports as off. It shares `f8` with the factory reset, so only the pair `f8 0c` is on the list.
+- **The options,** `fc 0c S T`, go together: S 0 auto, 1 high, 2 low; T 0 short, 1 standard, 2 long, 3 never. earcup sends
+  back what was read just before with one changed. mos9527's app offers them only while Speak-to-Chat is on, but
+  the XM5 takes and keeps them while it's off too (measured), so a restore needn't switch it on. The values not named
+  above are from both sources.
 
 ## 5. Steps
 
 1. **Reading and backups** (0.1). Done, except trying it on an XM6.
 2. **Changing settings**, as in section 4. Done on the XM5: the noise control mode, ambient level, focus on
-   voice, noise button, equaliser and DSEE. Then the other switches, auto power off.
+   voice, noise button, equaliser, DSEE and Speak-to-Chat. Then the other switches, auto power off.
 3. **Restore** from a backup: show the differences, ask, then write only those.
 4. **KDE.** Not designed. Likely a Plasma widget that runs `earcup --json`. A daemon only if it has to follow changes
    live (the headset does send notifications while connected).
@@ -167,7 +178,6 @@ recordings of a WF-LC900, which does that in its listening modes). earcup doesn'
 - Whether the ambient level can be changed while noise control is off (unknown; refused for now).
 - Whether switching multipoint needs an answer to an alert from the headset (mos9527 listens for one).
 - How two apps get along: what happens when Sony's app is connected at the same time (unknown).
-- `f8 0c` for Speak-to-Chat: Gadgetbridge sends `f8 0c V 01`, mos9527 the same (1 = no preview).
 - Whether the levels can be read right after the ACK, without waiting 2 s for an announcement that doesn't come (not
   tried).
 - Quick access (`f7 0d 02 A B`) is double and triple tap, but the values aren't known.

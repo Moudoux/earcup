@@ -138,6 +138,15 @@ pub const NOISE_BUTTON: Item =
 /// DSEE, Sony's upscaling of compressed music.
 pub const DSEE: Item = Item::setting("dsee", &[0xe2], Query::new(Table::One, 0xe6, 0x01));
 
+/// Speak-to-Chat, which pauses the music while you talk. Its options are a message of their own.
+pub const SPEAK_TO_CHAT: Item =
+    Item::setting("speak_to_chat", &[0xfc], Query::new(Table::One, 0xf6, 0x0c));
+pub const SPEAK_TO_CHAT_CONFIG: Item = Item::setting(
+    "speak_to_chat_config",
+    &[0xfc],
+    Query::new(Table::One, 0xfa, 0x0c),
+);
+
 const ANY_PRESET_EQ: &[u8] = &[0x50, 0x52, 0x57];
 
 /// The equaliser: the active preset and its levels. The other presets' can't be asked for.
@@ -190,8 +199,8 @@ pub const ITEMS: &[Item] = {
         DSEE,
         Item::setting("connection_priority", &[0xe3], Query::new(One, 0xe6, 0x02)),
         Item::setting("connection_priority", &[0xe1], Query::new(One, 0xe6, 0x00)).unless(&[0xe3]),
-        Item::setting("speak_to_chat", &[0xfc], Query::new(One, 0xf6, 0x0c)),
-        Item::setting("speak_to_chat_config", &[0xfc], Query::new(One, 0xfa, 0x0c)),
+        SPEAK_TO_CHAT,
+        SPEAK_TO_CHAT_CONFIG,
         Item::setting("pause_when_removed", &[0xf1], Query::new(One, 0xf6, 0x01)),
         Item::setting("auto_power_off", &[0x25], Query::new(One, 0x26, 0x05)),
         Item::setting("auto_power_off", &[0x24], Query::new(One, 0x26, 0x04)).unless(&[0x25]),

@@ -3,6 +3,7 @@
 
 use std::fmt::{self, Display};
 
+use clap::ValueEnum;
 use serde::{Serialize, Serializer};
 
 use crate::query::ITEMS;
@@ -157,14 +158,55 @@ pub struct Band {
 pub struct SpeakToChat {
     pub on: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub sensitivity: Option<&'static str>,
-    /// How long after you stop talking the music comes back.
+    pub sensitivity: Option<Sensitivity>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub timeout: Option<&'static str>,
+    pub timeout: Option<Timeout>,
+}
+
+/// How easily Speak-to-Chat takes a sound for your voice. The numbers are the headset's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+#[repr(u8)]
+pub enum Sensitivity {
+    Auto = 0,
+    High = 1,
+    Low = 2,
+}
+
+impl Display for Sensitivity {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(match self {
+            Self::Auto => "auto",
+            Self::High => "high",
+            Self::Low => "low",
+        })
+    }
+}
+
+/// How long after you stop talking the music comes back. The numbers are the headset's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+#[repr(u8)]
+pub enum Timeout {
+    Short = 0,
+    Standard = 1,
+    Long = 2,
+    Never = 3,
+}
+
+impl Display for Timeout {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(match self {
+            Self::Short => "short",
+            Self::Standard => "standard",
+            Self::Long => "long",
+            Self::Never => "never",
+        })
+    }
 }
 
 /// In most replies 0 is on and 1 is off.
-fn on_is_zero(byte: u8) -> Option<bool> {
+pub(crate) fn on_is_zero(byte: u8) -> Option<bool> {
     match byte {
         0 => Some(true),
         1 => Some(false),
@@ -498,21 +540,21 @@ fn connection_priority(byte: u8) -> Option<&'static str> {
     })
 }
 
-fn sensitivity(byte: u8) -> Option<&'static str> {
+pub(crate) fn sensitivity(byte: u8) -> Option<Sensitivity> {
     Some(match byte {
-        0 => "auto",
-        1 => "high",
-        2 => "low",
+        0 => Sensitivity::Auto,
+        1 => Sensitivity::High,
+        2 => Sensitivity::Low,
         _ => return None,
     })
 }
 
-fn timeout(byte: u8) -> Option<&'static str> {
+pub(crate) fn timeout(byte: u8) -> Option<Timeout> {
     Some(match byte {
-        0 => "short",
-        1 => "standard",
-        2 => "long",
-        3 => "never",
+        0 => Timeout::Short,
+        1 => Timeout::Standard,
+        2 => Timeout::Long,
+        3 => Timeout::Never,
         _ => return None,
     })
 }
