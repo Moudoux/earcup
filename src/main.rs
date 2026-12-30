@@ -5,16 +5,17 @@ use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
+use serde::Serialize;
 use serde_json::json;
 
 use earcup::backup::{self, Backup};
 use earcup::bluetooth::{Address, Rfcomm, connected_devices, service_channel};
-use earcup::change::{self, AmbientLevel, NoiseSetting};
+use earcup::change::{self, AmbientLevel, Changed, NoiseSetting};
 use earcup::functions;
 use earcup::query::Table;
 use earcup::readout;
 use earcup::session::Session;
-use earcup::settings::{NoiseMode, Settings, rows};
+use earcup::settings::{NoiseButton, NoiseMode, Settings, rows};
 
 /// Read, back up and change the settings of Sony WH-1000XM headphones.
 ///
@@ -72,6 +73,11 @@ enum Setting {
         /// 1 to 20
         level: AmbientLevel,
     },
+    /// Which modes the headset's button goes through: two of them, or all three
+    NoiseButton {
+        #[arg(num_args = 2..=3, required = true)]
+        modes: Vec<Mode>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -79,6 +85,16 @@ enum Mode {
     Cancelling,
     Ambient,
     Off,
+}
+
+impl From<Mode> for NoiseMode {
+    fn from(mode: Mode) -> Self {
+        match mode {
+            Mode::Cancelling => Self::Cancelling,
+            Mode::Ambient => Self::Ambient,
+            Mode::Off => Self::Off,
+        }
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -193,40 +209,41 @@ fn run(cli: &Cli) -> Result<(String, ExitCode)> {
             if let Some(path) = backup::ensure(&mut session, &directory, &headset.model)? {
                 eprintln!("earcup: saved a backup to {} first", path.display());
             }
-            let wanted = match setting {
-                Setting::NoiseControl { mode } => NoiseSetting::Mode(match mode {
-                    Mode::Cancelling => NoiseMode::Cancelling,
-                    Mode::Ambient => NoiseMode::Ambient,
-                    Mode::Off => NoiseMode::Off,
-                }),
+            let functions = &headset.functions;
+            let mut noise = |setting| change::set_noise_control(&mut session, functions, setting);
+            let (key, label, changed) = match setting {
+                Setting::NoiseControl { mode } => (
+                    "noise_control.mode",
+                    "Noise control",
+                    values(noise(NoiseSetting::Mode((*mode).into()))?.map(|n| n.mode))?,
+                ),
                 Setting::FocusOnVoice { state } => {
-                    NoiseSetting::FocusOnVoice(matches!(state, Switch::On))
+                    let on = matches!(state, Switch::On);
+                    (
+                        "noise_control.focus_on_voice",
+                        "Focus on voice",
+                        values(noise(NoiseSetting::FocusOnVoice(on))?.map(|n| n.focus_on_voice))?,
+                    )
                 }
-                Setting::AmbientLevel { level } => NoiseSetting::AmbientLevel(*level),
-            };
-            let changed = change::set_noise_control(&mut session, &headset.functions, wanted)?;
-            let (old, new) = (changed.before, changed.after);
-            let (key, label, old, new) = match setting {
-                Setting::NoiseControl { .. } => {
-                    ("mode", "Noise control", json!(old.mode), json!(new.mode))
-                }
-                Setting::FocusOnVoice { .. } => (
-                    "focus_on_voice",
-                    "Focus on voice",
-                    json!(old.focus_on_voice),
-                    json!(new.focus_on_voice),
-                ),
-                Setting::AmbientLevel { .. } => (
-                    "ambient_level",
+                Setting::AmbientLevel { level } => (
+                    "noise_control.ambient_level",
                     "Ambient level",
-                    json!(old.ambient_level),
-                    json!(new.ambient_level),
+                    values(noise(NoiseSetting::AmbientLevel(*level))?.map(|n| n.ambient_level))?,
                 ),
+                Setting::NoiseButton { modes } => {
+                    let modes: Vec<_> = modes.iter().map(|mode| (*mode).into()).collect();
+                    let button = NoiseButton::from_modes(&modes);
+                    let button = button.context("nothing changed: a mode is given twice")?;
+                    (
+                        "noise_button",
+                        "Noise button",
+                        values(change::set_noise_button(&mut session, functions, button)?)?,
+                    )
+                }
             };
+            let (old, new) = (changed.before, changed.after);
             if cli.json {
-                pretty(
-                    &json!({"setting": format!("noise_control.{key}"), "before": old, "now": new}),
-                )?
+                pretty(&json!({"setting": key, "before": old, "now": new}))?
             } else {
                 let (old, new) = (plain(&old), plain(&new));
                 if old == new {
@@ -238,6 +255,13 @@ fn run(cli: &Cli) -> Result<(String, ExitCode)> {
         }
     };
     Ok((text, code))
+}
+
+fn values<T: Serialize>(changed: Changed<T>) -> Result<Changed<serde_json::Value>> {
+    Ok(Changed {
+        before: serde_json::to_value(changed.before)?,
+        after: serde_json::to_value(changed.after)?,
+    })
 }
 
 /// A JSON value as people write it.

@@ -130,6 +130,10 @@ impl Item {
 pub const NOISE_CONTROL: Item =
     Item::setting("noise_control", &[0x6b], Query::new(Table::One, 0x66, 0x17));
 
+/// Which modes the headset's button goes through.
+pub const NOISE_BUTTON: Item =
+    Item::setting("noise_button", &[0x69], Query::new(Table::One, 0x66, 0x30));
+
 const ANY_PRESET_EQ: &[u8] = &[0x50, 0x52, 0x57];
 
 /// Everything earcup reads, with the function numbers that offer it. The mapping follows
@@ -142,7 +146,7 @@ pub const ITEMS: &[Item] = {
         Item::state("codec", &[0x12], Query::new(One, 0x12, 0x02)),
         NOISE_CONTROL,
         Item::setting("noise_control", &[0x6d], Query::new(One, 0x66, 0x19)).unless(&[0x6b]),
-        Item::setting("noise_button", &[0x69], Query::new(One, 0x66, 0x30)),
+        NOISE_BUTTON,
         Item::setting("eq_capability", &[0x50], Query::in_english(One, 0x50, 0x00)),
         Item::setting("eq_capability", &[0x52], Query::in_english(One, 0x50, 0x02)).unless(&[0x50]),
         Item::setting("eq_capability", &[0x57], Query::in_english(One, 0x50, 0x04))

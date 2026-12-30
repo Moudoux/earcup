@@ -9,11 +9,11 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use earcup::backup::{Backup, differences, ensure, latest};
-use earcup::change::{Changed, NoiseSetting, set_noise_control};
+use earcup::change::{Changed, NoiseSetting, set_noise_button, set_noise_control};
 use earcup::frame::{ACK, Decoder, Frame};
 use earcup::readout::{Bytes, Readout, Replies, identify, read};
 use earcup::session::{Link, Session};
-use earcup::settings::{NoiseControl, NoiseMode, Settings, rows};
+use earcup::settings::{NoiseButton, NoiseControl, NoiseMode, Settings, rows};
 
 const XM5: &str = include_str!("data/wh-1000xm5-2.3.1.txt");
 
@@ -101,16 +101,18 @@ impl FakeHeadset {
         if self.changes == Some(OnChange::Ignore) {
             return;
         }
-        let i = self.replies.iter().position(|(_, q, _)| q == &NOISE_GET);
-        let i = i.unwrap();
+        let get = [0x66, change[1]];
+        let i = self.replies.iter().position(|(_, q, _)| q == &get).unwrap();
         let mut reply = change.to_vec();
         reply[0] = 0x67;
-        // As measured: with noise cancelling on, the level stays, and that is announced.
-        if reply[4] == 0 {
-            reply[6] = self.replies[i].2[6];
-        }
-        if self.changes == Some(OnChange::MakeAndSwitchMode) {
-            reply[4] = 1 - reply[4];
+        if get == NOISE_GET {
+            // As measured: with noise cancelling on, the level stays, and that is announced.
+            if self.replies[i].2[4] == 0 && reply[4] == 0 {
+                reply[6] = self.replies[i].2[6];
+            }
+            if self.changes == Some(OnChange::MakeAndSwitchMode) {
+                reply[4] = 1 - reply[4];
+            }
         }
         self.replies[i].2 = reply.clone();
         if self.changes != Some(OnChange::MakeSilently) {
@@ -141,7 +143,7 @@ impl Link for &mut FakeHeadset {
                     frame.kind == 0x0c
                         && matches!(
                             frame.payload[..],
-                            [0x68, 0x17, 1, 0..=1, 0..=1, 0..=1, 0..=20]
+                            [0x68, 0x17, 1, 0..=1, 0..=1, 0..=1, 0..=20] | [0x68, 0x30, 1..=4]
                         ),
                     "not an agreed change: {frame:02x?}"
                 );
@@ -586,4 +588,56 @@ fn a_reported_level_of_0_is_not_used_for_ambient_sound() {
     let mut headset = FakeHeadset::new(XM5).with(&NOISE_GET, Some(&unhex("67 17 01 01 00 00 00")));
     let error = set(&mut headset, NoiseSetting::Mode(NoiseMode::Ambient)).unwrap_err();
     assert!(error.to_string().contains("nothing changed"), "{error}");
+}
+
+#[test]
+fn changes_the_noise_button_only() {
+    let before = read_from(&mut FakeHeadset::new(XM5)).unwrap();
+    let short = Duration::from_millis(20);
+    let set_button = |headset: &mut FakeHeadset, modes: &[NoiseMode]| {
+        headset.expected = 0;
+        let mut session = Session::new(headset).with_waits(short, short);
+        let functions = identify(&mut session)?.functions;
+        let button = NoiseButton::from_modes(modes).unwrap();
+        set_noise_button(&mut session, &functions, button)
+    };
+    use NoiseMode::{Ambient, Cancelling, Off};
+
+    let mut headset = FakeHeadset::new(XM5);
+    headset.changes = Some(OnChange::Make);
+    let changed = set_button(&mut headset, &[Off, Cancelling, Ambient]).unwrap();
+    assert_eq!(changed.before, NoiseButton::CancellingAmbient);
+    assert_eq!(changed.after, NoiseButton::CancellingAmbientOff);
+    assert_eq!(headset.changed, [unhex("68 30 01")]);
+
+    headset.expected = 0;
+    let after = read_from(&mut headset).unwrap();
+    let found = differences(&before.replies, &after.replies);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].0, "Noise button");
+
+    // Nothing is sent for what it already is, nor to a headset without this function.
+    headset.changes = None;
+    set_button(&mut headset, &[Cancelling, Ambient, Off]).unwrap();
+    let recording = XM5.replace(" 69 1a ", " 15 1a ");
+    let error = set_button(&mut FakeHeadset::new(&recording), &[Ambient, Off]).unwrap_err();
+    assert!(error.to_string().contains("can't change"), "{error}");
+
+    headset.changes = Some(OnChange::Ignore);
+    let error = set_button(&mut headset, &[Ambient, Off]).unwrap_err();
+    assert!(error.to_string().contains("didn't keep"), "{error}");
+}
+
+#[test]
+fn the_noise_button_takes_two_or_three_different_modes() {
+    use NoiseMode::{Ambient, Cancelling, Off};
+    for modes in [
+        &[][..],
+        &[Off],
+        &[Off, Off],
+        &[Off, Ambient, Off],
+        &[Off, Ambient, Cancelling, Off],
+    ] {
+        assert_eq!(NoiseButton::from_modes(modes), None, "{modes:?}");
+    }
 }

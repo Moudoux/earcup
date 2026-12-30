@@ -18,7 +18,7 @@ pub struct Settings {
     pub noise_control: Option<NoiseControl>,
     /// What the NC/AMB button switches between.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub noise_button: Option<&'static str>,
+    pub noise_button: Option<NoiseButton>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub equalizer: Option<Equalizer>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -66,6 +66,52 @@ impl Display for NoiseMode {
             Self::Cancelling => "noise cancelling",
             Self::Ambient => "ambient sound",
         })
+    }
+}
+
+/// The modes the headset's button goes through: any two, or all three.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum NoiseButton {
+    #[serde(rename = "noise cancelling, ambient sound, off")]
+    CancellingAmbientOff,
+    #[serde(rename = "noise cancelling, ambient sound")]
+    CancellingAmbient,
+    #[serde(rename = "noise cancelling, off")]
+    CancellingOff,
+    #[serde(rename = "ambient sound, off")]
+    AmbientOff,
+}
+
+impl NoiseButton {
+    pub const fn modes(self) -> &'static [NoiseMode] {
+        use NoiseMode::{Ambient, Cancelling, Off};
+        match self {
+            Self::CancellingAmbientOff => &[Cancelling, Ambient, Off],
+            Self::CancellingAmbient => &[Cancelling, Ambient],
+            Self::CancellingOff => &[Cancelling, Off],
+            Self::AmbientOff => &[Ambient, Off],
+        }
+    }
+
+    /// The other way around, in any order. `None` for a mode given twice or on its own.
+    pub fn from_modes(modes: &[NoiseMode]) -> Option<Self> {
+        let all = [
+            Self::CancellingAmbientOff,
+            Self::CancellingAmbient,
+            Self::CancellingOff,
+            Self::AmbientOff,
+        ];
+        all.into_iter().find(|button| {
+            let own = button.modes();
+            own.len() == modes.len() && own.iter().all(|mode| modes.contains(mode))
+        })
+    }
+}
+
+impl Display for NoiseButton {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let modes: Vec<_> = self.modes().iter().map(NoiseMode::to_string).collect();
+        f.write_str(&modes.join(", "))
     }
 }
 
@@ -203,12 +249,12 @@ pub(crate) fn noise_control(reply: &[u8]) -> Option<NoiseControl> {
     })
 }
 
-fn noise_button(byte: u8) -> Option<&'static str> {
+pub(crate) fn noise_button(byte: u8) -> Option<NoiseButton> {
     Some(match byte {
-        0x01 => "noise cancelling, ambient sound, off",
-        0x02 => "noise cancelling, ambient sound",
-        0x03 => "noise cancelling, off",
-        0x04 => "ambient sound, off",
+        0x01 => NoiseButton::CancellingAmbientOff,
+        0x02 => NoiseButton::CancellingAmbient,
+        0x03 => NoiseButton::CancellingOff,
+        0x04 => NoiseButton::AmbientOff,
         _ => return None,
     })
 }
@@ -389,7 +435,7 @@ pub fn rows(replies: &Replies) -> Vec<(String, String)> {
     add(
         "noise_button",
         "Noise button",
-        settings.noise_button.map(text),
+        settings.noise_button.map(|b| b.to_string()),
     );
     if let Some(eq) = &settings.equalizer {
         add("eq", "Equaliser", Some(eq.preset.clone()));

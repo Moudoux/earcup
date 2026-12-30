@@ -27,8 +27,8 @@ Noise control, equaliser, battery and the rest, without the phone app.
 earcup asks the headphones for their settings over Bluetooth and prints them. It can save them to a file and tell you
 later what changed.
 
-It can also change the noise control: the mode, the ambient sound level and focus on
-voice. The other settings are read-only for now; changing them comes one at a time.
+It can also change the noise control: the mode, the ambient sound level, focus on voice and what the button does. The
+other settings are read-only for now; changing them comes one at a time.
 
 ```console
 $ earcup
@@ -68,6 +68,7 @@ Pair and connect the headphones as usual, then:
 | `earcup diff [FILE]` | Compares the settings with a backup, by default the newest |
 | `earcup set noise-control MODE` | Switches to `cancelling`, `ambient` or `off` |
 | `earcup set ambient-level LEVEL` | Changes the ambient sound level, 1 to 20. Only in ambient sound mode |
+| `earcup set noise-button MODE MODE [MODE]` | Picks the modes the headphones' button goes through, such as `cancelling ambient` |
 | `earcup set focus-on-voice on\|off` | Lets voices through more. Only in ambient sound mode |
 | `earcup features` | Lists the functions the headphones say they have |
 

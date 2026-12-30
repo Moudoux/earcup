@@ -2,18 +2,23 @@
 //! file, from a typed value, and making one whose command and subject aren't on the list
 //! doesn't compile. The subject counts too: `f8 0c` is Speak-to-Chat, `f8 09` a factory reset.
 
+use std::fmt::Display;
 use std::str::FromStr;
 
 use anyhow::{Context, Result, bail};
 
-use crate::query::{NOISE_CONTROL, Table};
+use crate::query::{Item, NOISE_BUTTON, NOISE_CONTROL, Table};
 use crate::readout::{Functions, to_hex};
 use crate::session::{Link, Session};
-use crate::settings::{self, NoiseControl, NoiseMode};
+use crate::settings::{self, NoiseButton, NoiseControl, NoiseMode};
 
 /// The list, as command and subject in table 1. `docs/PLAN.md` has the ones agreed for later.
 const fn is_allowed(command: u8, subject: u8) -> bool {
-    matches!((command, subject), (0x68, 0x17)) // noise control
+    matches!(
+        (command, subject),
+        (0x68, 0x17) // noise control
+            | (0x68, 0x30) // noise button
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +54,15 @@ impl Change {
         let voice = u8::from(wanted.focus_on_voice);
         // The first value is 0 while a slider is being dragged and 1 when it's done.
         Some(Self::new::<0x68, 0x17>(&[1, on, mode, voice, level]))
+    }
+
+    fn noise_button(wanted: NoiseButton) -> Self {
+        Self::new::<0x68, 0x30>(&[match wanted {
+            NoiseButton::CancellingAmbientOff => 1,
+            NoiseButton::CancellingAmbient => 2,
+            NoiseButton::CancellingOff => 3,
+            NoiseButton::AmbientOff => 4,
+        }])
     }
 
     pub const fn table(&self) -> Table {
@@ -97,6 +111,15 @@ pub struct Changed<T> {
     pub after: T,
 }
 
+impl<T> Changed<T> {
+    pub fn map<U>(self, f: impl Fn(T) -> U) -> Changed<U> {
+        Changed {
+            before: f(self.before),
+            after: f(self.after),
+        }
+    }
+}
+
 /// Changes one noise control setting, leaves the others alone, and reads them back.
 ///
 /// The level and focus on voice only in ambient sound mode. With noise cancelling on, the
@@ -107,16 +130,7 @@ pub fn set_noise_control<L: Link>(
     functions: &Functions,
     setting: NoiseSetting,
 ) -> Result<Changed<NoiseControl>> {
-    if !NOISE_CONTROL.applies(functions.of(Table::One)) {
-        bail!("earcup can't change the noise control of this headset yet");
-    }
-    let reply = session.ask(&NOISE_CONTROL.query)?;
-    let reply = reply.context("the headset didn't tell its noise control settings")?;
-    let not_understood = || {
-        let reply = to_hex(&reply);
-        format!("nothing changed: earcup can't work with the noise control reply {reply}")
-    };
-    let before = decode(&reply).with_context(not_understood)?;
+    let before = current(session, functions, &NOISE_CONTROL, decode)?;
 
     let mut wanted = before;
     let only_in_ambient = match setting {
@@ -145,12 +159,70 @@ pub fn set_noise_control<L: Link>(
              {before} now. `earcup set noise-control ambient` switches it"
         );
     }
-    let change = Change::noise_control(&wanted).with_context(not_understood)?;
+    let change = Change::noise_control(&wanted).with_context(|| {
+        let level = wanted.ambient_level;
+        format!("nothing changed: the headset has {level} as the ambient level, not 1 to 20")
+    })?;
+    make(session, &NOISE_CONTROL, decode, &change, before, wanted)
+}
 
-    let unsure = "the noise control may or may not have changed; `earcup` shows it";
-    session.change(&change).context(unsure)?;
-    let reply = session.ask(&NOISE_CONTROL.query).context(unsure)?;
-    let after = reply.as_deref().and_then(decode).context(unsure)?;
+/// Changes which modes the headset's button goes through, and reads it back.
+pub fn set_noise_button<L: Link>(
+    session: &mut Session<L>,
+    functions: &Functions,
+    wanted: NoiseButton,
+) -> Result<Changed<NoiseButton>> {
+    let before = current(session, functions, &NOISE_BUTTON, decode_button)?;
+    if wanted == before {
+        let after = before;
+        return Ok(Changed { before, after });
+    }
+    let change = Change::noise_button(wanted);
+    make(
+        session,
+        &NOISE_BUTTON,
+        decode_button,
+        &change,
+        before,
+        wanted,
+    )
+}
+
+type Decode<T> = fn(&[u8]) -> Option<T>;
+
+/// Reads a setting before a change. Fails if earcup doesn't know all of the reply.
+fn current<L: Link, T>(
+    session: &mut Session<L>,
+    functions: &Functions,
+    item: &Item,
+    decode: Decode<T>,
+) -> Result<T> {
+    let name = item.key.replace('_', " ");
+    if !item.applies(functions.of(item.query.table())) {
+        bail!("earcup can't change the {name} of this headset yet");
+    }
+    let reply = session.ask(&item.query)?;
+    let reply = reply.with_context(|| format!("the headset didn't tell its {name} setting"))?;
+    decode(&reply).with_context(|| {
+        let reply = to_hex(&reply);
+        format!("nothing changed: earcup can't work with the {name} reply {reply}")
+    })
+}
+
+/// Sends a change and reads the setting back. Anything but `wanted` is an error.
+fn make<L: Link, T: PartialEq + Display>(
+    session: &mut Session<L>,
+    item: &Item,
+    decode: Decode<T>,
+    change: &Change,
+    before: T,
+    wanted: T,
+) -> Result<Changed<T>> {
+    let name = item.key.replace('_', " ");
+    let unsure = || format!("the {name} may or may not have changed; `earcup` shows it");
+    session.change(change).with_context(unsure)?;
+    let reply = session.ask(&item.query).with_context(unsure)?;
+    let after = reply.as_deref().and_then(decode).with_context(unsure)?;
     if after != wanted {
         bail!("the headset didn't keep the change: asked for {wanted}, but it has {after}");
     }
@@ -163,6 +235,14 @@ fn decode(reply: &[u8]) -> Option<NoiseControl> {
     settings::noise_control(reply).filter(|_| known)
 }
 
+/// The reply to [`NOISE_BUTTON`], likewise.
+fn decode_button(reply: &[u8]) -> Option<NoiseButton> {
+    match *reply {
+        [0x67, 0x30, value] => settings::noise_button(value),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,7 +251,7 @@ mod tests {
     fn only_the_list_is_allowed() {
         for command in 0..=255 {
             for subject in 0..=255 {
-                let listed = [(0x68, 0x17)].contains(&(command, subject));
+                let listed = [(0x68, 0x17), (0x68, 0x30)].contains(&(command, subject));
                 assert_eq!(
                     is_allowed(command, subject),
                     listed,
@@ -214,6 +294,24 @@ mod tests {
             let made = Change::noise_control(&wanted);
             let made = made.as_ref().map(Change::payload);
             assert_eq!(made, expected.as_ref().map(|e| &e[..]), "{wanted}");
+        }
+    }
+
+    #[test]
+    fn noise_button_messages_read_back_the_same() {
+        for value in 1..=4 {
+            let button = decode_button(&[0x67, 0x30, value]).unwrap();
+            let made = Change::noise_button(button);
+            assert_eq!(made.payload(), [0x68, 0x30, value]);
+            assert_eq!(NoiseButton::from_modes(button.modes()), Some(button));
+        }
+        for unknown in [
+            &[0x67, 0x30, 0][..],
+            &[0x67, 0x30, 5],
+            &[0x67, 0x30],
+            &[0x67, 0x30, 1, 0],
+        ] {
+            assert_eq!(decode_button(unknown), None, "{unknown:02x?}");
         }
     }
 

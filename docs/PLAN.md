@@ -58,7 +58,7 @@ table) the function list. No other handshake is needed (measured).
 | Codec | `12 02` | `13 02 V` | `10` LDAC, `01` SBC, `02` AAC |
 | Noise control, XM5 | `66 17` | `67 17 X E M V L` | X 0 while a slider is dragged, 1 when done, E on, M 0 NC / 1 ambient, V voice, L level 1-20 |
 | Noise control, XM6 | `66 19` | same, then `A S` | A automatic, S sensitivity (sonyctl's capture; mos9527) |
-| Noise button | `66 30` | `67 30 V` | which modes it goes through |
+| Noise button | `66 30` | `67 30 V` | NC, ambient, off: 1 all, 2 NC and ambient, 3 NC and off, 4 ambient and off |
 | Equaliser | `56 00` | `57 00 P N L...` | preset, count, levels from 0 |
 | its range | `50 00 01` | `51 00 N S ...` | bands, steps (XM5: 6 and 21, so level 10 is 0), presets |
 | its bands | `5a 00` | `5b 00 N (U HH)...` | U `01` Hz, `02` kHz, `10` Clear Bass |
@@ -88,7 +88,7 @@ marked yes have been sent to an XM5 and stuck. Sources: mos9527 (`HeadphonesV2.c
 |---|---|---|---|
 | Ambient level | `68 17 01 E M V L`, the rest as read just before | both | yes |
 | Noise control mode, focus on voice | the same; off is E 0 and M 0 | both | yes |
-| Noise button | `68 30 V` | mos9527 | |
+| Noise button | `68 30 V`, V 1 to 4 | mos9527; the values in both | yes |
 | Equaliser preset | `58 00 P 00` | both | |
 | Equaliser levels, of Manual and Custom only | `58 00 P N L...` | both | |
 | DSEE | `e8 01 V` | both | |
@@ -122,11 +122,30 @@ The same goes for focus on voice: both apps offer it in ambient sound mode only 
 will have: set to 10 in ambient sound, it was still 10 with noise cancelling on and after switching back. So a restore of
 another level while noise cancelling is on has to switch to ambient sound, set the level and switch back.
 
+**The noise button** (measured on the XM5 with values 1 and 2; 3 and 4 are from source). With all three modes, a press goes
+from noise cancelling to ambient sound, then off, then back.
+
+**The equaliser** (next, nothing sent yet). The headset only tells the levels of the active preset, so the levels in Custom
+1 and 2 can be lost without anyone having seen them. `58 00 P 00` chooses a preset without sending levels; that it leaves
+the stored ones alone is an assumption. In this order, each step agreed before it is sent:
+
+1. Test the assumption on Manual (`a0`), whose levels are in the backup: choose a fixed preset such as Bright
+   (`58 00 10 00`), then Manual again (`58 00 a0 00`), and compare with the backup. If the levels changed, stop: presets
+   can then only be chosen together with their levels.
+2. If they survived, choose Custom 1 and Custom 2 the same way, and save each with `earcup backup FILE`. Not in the
+   backup directory, where they would become the newest backup, which `earcup diff` compares with.
+3. Only then allow levels (`58 00 P N L...`), starting with one band of Manual. All bands go together, so send back what
+   was read just before with one changed. N and the highest level come from the capability reply (XM5: 6, and 0 to 20,
+   Clear Bass first). Only Manual and Custom take levels, only for the active preset, and only a preset the capability
+   reply lists can be chosen.
+
+The value of every preset, and whether the headset announces a change (`59 00`), are to be checked on the way.
+
 ## 5. Steps
 
 1. **Reading and backups** (0.1). Done, except trying it on an XM6.
-2. **Changing settings**, as in section 4. Done on the XM5: the ambient level, noise control mode and focus
-   on voice. Then the noise button, the equaliser, the switches, auto power off.
+2. **Changing settings**, as in section 4. Done on the XM5: the noise control mode, ambient level, focus on
+   voice and noise button. Then the equaliser, the switches, auto power off.
 3. **Restore** from a backup: show the differences, ask, then write only those.
 4. **KDE.** Not designed. Likely a Plasma widget that runs `earcup --json`. A daemon only if it has to follow changes
    live (the headset does send notifications while connected).
