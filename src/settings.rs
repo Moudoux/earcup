@@ -569,7 +569,16 @@ pub(crate) fn timeout(byte: u8) -> Option<Timeout> {
     })
 }
 
-fn auto_power_off(byte: u8) -> Option<&'static str> {
+/// When the headphones switch themselves off. The numbers are the headset's. The times aren't
+/// here: the sources disagree on the message for them, and the WH-1000XM5 has none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[repr(u8)]
+pub enum PowerOff {
+    WhenTakenOff = 0x10,
+    Never = 0x11,
+}
+
+pub(crate) fn auto_power_off(byte: u8) -> Option<&'static str> {
     Some(match byte {
         0x00 => "after 5 minutes",
         0x01 => "after 30 minutes",

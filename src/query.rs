@@ -26,6 +26,7 @@ const fn is_get(table: Table, command: u8) -> bool {
                 | 0x04 // device info
                 | 0x06 // supported functions
                 | 0x12 // codec and other common status
+                | 0x20 // power settings: the options
                 | 0x22 // battery
                 | 0x26 // power settings
                 | 0x50 // equaliser capability
@@ -163,6 +164,20 @@ pub const PAUSE_WHEN_REMOVED: Item = Item::setting(
     Query::new(Table::One, 0xf6, 0x01),
 );
 
+/// When the headphones switch themselves off. The reply also has the time picked last.
+pub const AUTO_POWER_OFF: Item = Item::setting(
+    "auto_power_off",
+    &[0x25],
+    Query::new(Table::One, 0x26, 0x05),
+);
+
+/// Which of these the headset has. Only asked before a change, so it isn't in backups.
+pub const AUTO_POWER_OFF_OPTIONS: Item = Item::state(
+    "auto_power_off_options",
+    &[0x25],
+    Query::new(Table::One, 0x20, 0x05),
+);
+
 /// Which voice assistant the headphones start.
 pub const VOICE_ASSISTANT: Item = Item::setting(
     "voice_assistant",
@@ -269,7 +284,7 @@ pub const ITEMS: &[Item] = {
         SPEAK_TO_CHAT,
         SPEAK_TO_CHAT_CONFIG,
         PAUSE_WHEN_REMOVED,
-        Item::setting("auto_power_off", &[0x25], Query::new(One, 0x26, 0x05)),
+        AUTO_POWER_OFF,
         Item::setting("auto_power_off", &[0x24], Query::new(One, 0x26, 0x04)).unless(&[0x25]),
         VOICE_ASSISTANT,
         Item::setting("quick_access", &[0xfd], Query::new(One, 0xf6, 0x0d)),
@@ -297,7 +312,8 @@ mod tests {
     #[test]
     fn everything_sent_is_a_get() {
         let fixed = [PROTOCOL, MODEL, FIRMWARE, FUNCTIONS_ONE, FUNCTIONS_TWO];
-        for query in ITEMS.iter().map(|i| i.query).chain(fixed) {
+        let items = ITEMS.iter().chain([&AUTO_POWER_OFF_OPTIONS]);
+        for query in items.map(|i| i.query).chain(fixed) {
             assert!(is_get(query.table(), query.payload()[0]), "{query:?}");
         }
     }

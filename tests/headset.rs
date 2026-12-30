@@ -10,24 +10,25 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use earcup::backup::{Backup, differences, ensure, latest};
 use earcup::change::{
-    Changed, ChatOption, ChatOptions, NoiseSetting, set_chat_option, set_connection_priority,
-    set_dsee, set_levels, set_noise_button, set_noise_control, set_pause_when_removed,
-    set_phone_assistant, set_preset, set_speak_to_chat, set_touch_panel, set_voice_guidance,
+    Changed, ChatOption, ChatOptions, NoiseSetting, set_auto_power_off, set_chat_option,
+    set_connection_priority, set_dsee, set_levels, set_noise_button, set_noise_control,
+    set_pause_when_removed, set_phone_assistant, set_preset, set_speak_to_chat, set_touch_panel,
+    set_voice_guidance,
 };
 use earcup::frame::{ACK, Decoder, Frame};
 use earcup::readout::{Bytes, Functions, Readout, Replies, identify, read};
 use earcup::session::{Link, Session};
 use earcup::settings::{
-    Equalizer, NoiseButton, NoiseControl, NoiseMode, Preset, Priority, Sensitivity, Settings,
-    Timeout, rows,
+    Equalizer, NoiseButton, NoiseControl, NoiseMode, PowerOff, Preset, Priority, Sensitivity,
+    Settings, Timeout, rows,
 };
 
 const XM5: &str = include_str!("data/wh-1000xm5-2.3.1.txt");
 
 /// Even command numbers ask or set; these are the ones that ask (see `ProtocolV2T1.hpp`).
-const GETS: [u8; 17] = [
-    0x00, 0x04, 0x06, 0x12, 0x22, 0x26, 0x46, 0x50, 0x56, 0x5a, 0x66, 0xd0, 0xd6, 0xe6, 0xf6, 0xfa,
-    0x02,
+const GETS: [u8; 18] = [
+    0x00, 0x04, 0x06, 0x12, 0x20, 0x22, 0x26, 0x46, 0x50, 0x56, 0x5a, 0x66, 0xd0, 0xd6, 0xe6, 0xf6,
+    0xfa, 0x02,
 ];
 
 const NOISE_GET: [u8; 2] = [0x66, 0x17];
@@ -250,31 +251,32 @@ impl Link for &mut FakeHeadset {
                     is_guidance
                         || frame.kind == 0x0c
                             && matches!(
-                                frame.payload[..],
-                                [0x68, 0x17, 1, 0..=1, 0..=1, 0..=1, 0..=20]
-                                    | [0x68, 0x30, 1..=4]
-                                    | [0x94, 0x00, 0]
-                                    | [0x98, 0x00, 0x0a | 0x0c, 1]
-                                    | [0xd8, 0xd1..=0xd4, 0, 0..=1]
-                                    | [0xe8, 0x00..=0x01, 0..=1]
-                                    | [0xf8, 0x01, 0..=1]
-                                    | [0xf8, 0x04, 0x30]
-                                    | [0xf8, 0x0c, 0..=1, 1]
-                                    | [0xfc, 0x0c, 0..=2, 0..=3]
-                                    | [0x58, 0x00, 0x00 | 0x10..=0x17 | 0xa0..=0xa2, 0]
-                                    | [
-                                        0x58,
-                                        0x00,
-                                        0xa0..=0xa2,
-                                        6,
-                                        0..=20,
-                                        0..=20,
-                                        0..=20,
-                                        0..=20,
-                                        0..=20,
-                                        0..=20
-                                    ]
-                            ),
+                                                           frame.payload[..],
+                                                           [0x28, 0x05, 0x10..=0x11, 0]
+                            | [0x68, 0x17, 1, 0..=1, 0..=1, 0..=1, 0..=20]
+                                                               | [0x68, 0x30, 1..=4]
+                                                               | [0x94, 0x00, 0]
+                                                               | [0x98, 0x00, 0x0a | 0x0c, 1]
+                                                               | [0xd8, 0xd1..=0xd4, 0, 0..=1]
+                                                               | [0xe8, 0x00..=0x01, 0..=1]
+                                                               | [0xf8, 0x01, 0..=1]
+                                                               | [0xf8, 0x04, 0x30]
+                                                               | [0xf8, 0x0c, 0..=1, 1]
+                                                               | [0xfc, 0x0c, 0..=2, 0..=3]
+                                                               | [0x58, 0x00, 0x00 | 0x10..=0x17 | 0xa0..=0xa2, 0]
+                                                               | [
+                                                                   0x58,
+                                                                   0x00,
+                                                                   0xa0..=0xa2,
+                                                                   6,
+                                                                   0..=20,
+                                                                   0..=20,
+                                                                   0..=20,
+                                                                   0..=20,
+                                                                   0..=20,
+                                                                   0..=20
+                                                               ]
+                                                       ),
                     "not an agreed change: {frame:02x?}"
                 );
                 match self.changes {
@@ -1476,4 +1478,85 @@ fn questions_about_the_connection_priority_get_no_answer() {
         assert!(error.to_string().contains(&expected), "{error}");
         assert_eq!(headset.changed, [unhex("e8 00 01")]);
     }
+}
+
+/// A headset with these options for auto power off.
+fn with_power_options(reply: &str) -> FakeHeadset {
+    FakeHeadset::new(XM5).with(&[0x20, 0x05], Some(&unhex(reply)))
+}
+
+fn power_off(headset: &mut FakeHeadset, when: PowerOff) -> anyhow::Result<Changed<&'static str>> {
+    connected(headset, |session, functions| {
+        set_auto_power_off(session, functions, when)
+    })
+}
+
+#[test]
+fn changes_auto_power_off_and_back() {
+    let before = read_from(&mut FakeHeadset::new(XM5)).unwrap();
+    for on_change in [OnChange::Make, OnChange::MakeSilently] {
+        for chatty in [false, true] {
+            let mut headset = FakeHeadset::new(XM5);
+            (headset.changes, headset.chatty) = (Some(on_change), chatty);
+            let changed = power_off(&mut headset, PowerOff::Never).unwrap();
+            assert_eq!((changed.before, changed.after), ("when taken off", "never"));
+            headset.expected = 0;
+            let after = read_from(&mut headset).unwrap();
+            let expected = ["Auto power off", "when taken off", "never"].map(str::to_owned);
+            assert_eq!(
+                differences(&before.replies, &after.replies),
+                [expected.into()]
+            );
+
+            power_off(&mut headset, PowerOff::WhenTakenOff).unwrap();
+            assert_eq!(
+                headset.changed,
+                [unhex("28 05 11 00"), unhex("28 05 10 00")]
+            );
+            headset.expected = 0;
+            let after = read_from(&mut headset).unwrap();
+            assert_eq!(differences(&before.replies, &after.replies), []);
+            assert_eq!(headset.acks, headset.sent, "every message gets one ACK");
+        }
+    }
+}
+
+/// The fake fails the test if any change is sent here.
+#[test]
+fn auto_power_off_is_not_sent_without_need_or_knowledge() {
+    let changed = power_off(&mut FakeHeadset::new(XM5), PowerOff::WhenTakenOff).unwrap();
+    assert_eq!(changed.before, changed.after);
+
+    let mut silent = FakeHeadset::new(XM5).with(&[0x20, 0x05], None);
+    let error = power_off(&mut silent, PowerOff::Never).unwrap_err();
+    assert!(error.to_string().contains("didn't tell"), "{error}");
+    let mut without = with_power_options("21 05 02 10 04");
+    let error = power_off(&mut without, PowerOff::Never).unwrap_err();
+    let expected = "nothing changed: the headset can't switch itself off \"never\". It has when \
+                    taken off, after 15 minutes";
+    assert_eq!(error.to_string(), expected);
+    let error = power_off(&mut with_power_options("21 05 03 10 11"), PowerOff::Never).unwrap_err();
+    assert!(error.to_string().contains("21 05 03 10 11"), "{error}");
+
+    for reply in ["27 05 12 00", "27 05 10 03"] {
+        let mut odd = FakeHeadset::new(XM5).with(&[0x26, 0x05], Some(&unhex(reply)));
+        let error = power_off(&mut odd, PowerOff::Never).unwrap_err();
+        assert!(error.to_string().contains(reply), "{error}");
+    }
+    let recording = XM5.replace(" 25 21 ", " 15 21 ");
+    let error = power_off(&mut FakeHeadset::new(&recording), PowerOff::Never).unwrap_err();
+    assert!(error.to_string().contains("can't change"), "{error}");
+}
+
+#[test]
+fn auto_power_off_that_did_not_stick_is_an_error() {
+    let mut headset = FakeHeadset::new(XM5);
+    headset.changes = Some(OnChange::Ignore);
+    let error = power_off(&mut headset, PowerOff::Never).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("asked for never, but it has when taken off"),
+        "{error}"
+    );
 }

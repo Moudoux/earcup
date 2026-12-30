@@ -8,15 +8,15 @@ use std::str::FromStr;
 use anyhow::{Context, Result, bail};
 
 use crate::query::{
-    CONNECTION_PRIORITY, DSEE, EQ, EQ_BANDS, EQ_CAPABILITY, GENERAL, Item, NOISE_BUTTON,
-    NOISE_CONTROL, PAUSE_WHEN_REMOVED, SPEAK_TO_CHAT, SPEAK_TO_CHAT_CONFIG, Table, VOICE_ASSISTANT,
-    VOICE_GUIDANCE,
+    AUTO_POWER_OFF, AUTO_POWER_OFF_OPTIONS, CONNECTION_PRIORITY, DSEE, EQ, EQ_BANDS, EQ_CAPABILITY,
+    GENERAL, Item, NOISE_BUTTON, NOISE_CONTROL, PAUSE_WHEN_REMOVED, SPEAK_TO_CHAT,
+    SPEAK_TO_CHAT_CONFIG, Table, VOICE_ASSISTANT, VOICE_GUIDANCE,
 };
 use crate::readout::{Functions, to_hex};
 use crate::session::{Alert, Link, Session};
 use crate::settings::{
-    self, EqBand, EqLayout, Equalizer, NoiseButton, NoiseControl, NoiseMode, Preset, Priority,
-    Sensitivity, Timeout,
+    self, EqBand, EqLayout, Equalizer, NoiseButton, NoiseControl, NoiseMode, PowerOff, Preset,
+    Priority, Sensitivity, Timeout,
 };
 
 /// The list, as table, command and subject. `docs/PLAN.md` has the ones agreed for later.
@@ -24,7 +24,8 @@ const fn is_allowed(table: Table, command: u8, subject: u8) -> bool {
     match table {
         Table::One => matches!(
             (command, subject),
-            (0x58, 0x00) // equaliser
+            (0x28, 0x05) // auto power off
+                | (0x58, 0x00) // equaliser
                 | (0x68, 0x17) // noise control
                 | (0x68, 0x30) // noise button
                 | (0x94, 0x00) // asking before some changes
@@ -132,6 +133,11 @@ impl Change {
     /// 0 is on.
     fn pause_when_removed(on: bool) -> Self {
         Self::new::<0xf8, 0x01>(&[u8::from(!on)])
+    }
+
+    /// The last value is the time picked last. Both sources send 0 with these two.
+    fn auto_power_off(wanted: PowerOff) -> Self {
+        Self::new::<0x28, 0x05>(&[wanted as u8, 0])
     }
 
     /// Makes the phone's own voice assistant the one that the headphones start.
@@ -547,6 +553,35 @@ pub fn set_pause_when_removed<L: Link>(
     )
 }
 
+/// Chooses when the headphones switch themselves off, and reads it back.
+///
+/// Only what the headset lists: a `LinkBuds S` turns the others into "when taken off".
+pub fn set_auto_power_off<L: Link>(
+    session: &mut Session<L>,
+    functions: &Functions,
+    when: PowerOff,
+) -> Result<Changed<&'static str>> {
+    let item = &AUTO_POWER_OFF;
+    let before = current(session, functions, item, decode_power_off)?;
+    let wanted = settings::auto_power_off(when as u8).context("no such option")?;
+    if wanted == before {
+        let after = before;
+        return Ok(Changed { before, after });
+    }
+    let options = &AUTO_POWER_OFF_OPTIONS;
+    let options = current(session, functions, options, decode_power_off_options)?;
+    if !options.contains(&(when as u8)) {
+        let names = options.iter().map(|option| {
+            let name = settings::auto_power_off(*option);
+            name.map_or_else(|| format!("{option:02x}"), str::to_owned)
+        });
+        let names = names.collect::<Vec<_>>().join(", ");
+        bail!("nothing changed: the headset can't switch itself off \"{wanted}\". It has {names}");
+    }
+    let change = Change::auto_power_off(when);
+    make(session, item, decode_power_off, &change, before, wanted)
+}
+
 /// The function of a headset that can ask before it makes a change.
 const ALERTS: u8 = 0x90;
 
@@ -773,6 +808,25 @@ fn decode_pause(reply: &[u8]) -> Option<OnOff> {
     }
 }
 
+/// The reply to [`AUTO_POWER_OFF`], likewise. Another time picked last than 0 hasn't been seen,
+/// and a change would lose it.
+fn decode_power_off(reply: &[u8]) -> Option<&'static str> {
+    match *reply {
+        [0x27, 0x05, value, 0] => settings::auto_power_off(value),
+        _ => None,
+    }
+}
+
+/// The reply to [`AUTO_POWER_OFF_OPTIONS`]: how many, and their numbers.
+fn decode_power_off_options(reply: &[u8]) -> Option<Vec<u8>> {
+    match *reply {
+        [0x21, 0x05, count, ref options @ ..] if options.len() == usize::from(count) => {
+            Some(options.to_vec())
+        }
+        _ => None,
+    }
+}
+
 /// The reply to [`VOICE_ASSISTANT`], likewise.
 fn decode_assistant(reply: &[u8]) -> Option<&'static str> {
     match *reply {
@@ -820,6 +874,7 @@ mod tests {
         let everything = (0..=255).flat_map(|command| (0..=255).map(move |s| (command, s)));
         for (command, subject) in everything {
             let listed = [
+                (0x28, 0x05),
                 (0x58, 0x00),
                 (0x68, 0x17),
                 (0x68, 0x30),
@@ -1028,6 +1083,7 @@ mod tests {
                     (Change::alerts(), None),
                     (Change::phone_assistant(), None),
                     (Change::voice_guidance(false), None),
+                    (Change::auto_power_off(PowerOff::Never), None),
                     (Change::connection_priority(Priority::SoundQuality), None),
                     (
                         Change::connection_priority(Priority::StableConnection),
@@ -1055,6 +1111,37 @@ mod tests {
         assert_eq!(read(0xff), Some("none"));
         assert_eq!(read(0x77), None);
         assert_eq!(decode_assistant(&[0xf7, 0x04, 0x30, 0]), None);
+    }
+
+    #[test]
+    fn auto_power_off_messages_read_back_the_same() {
+        for (when, value, name) in [
+            (PowerOff::WhenTakenOff, 0x10, "when taken off"),
+            (PowerOff::Never, 0x11, "never"),
+        ] {
+            let change = Change::auto_power_off(when);
+            assert_eq!(change.payload(), [0x28, 0x05, value, 0]);
+            assert_eq!(decode_power_off(&[0x27, 0x05, value, 0]), Some(name));
+            assert!(change.is_announced_by(0x0c, &[0x29, 0x05, value, 0]));
+            assert!(!change.is_announced_by(0x0c, &[0x29, 0x05, value ^ 1, 0]));
+        }
+        for unknown in [
+            &[0x27, 0x05, 0x12, 0][..],
+            &[0x27, 0x05, 0x10, 1],
+            &[0x27, 0x05, 0x10],
+            &[0x27, 0x04, 0x10, 0],
+        ] {
+            assert_eq!(decode_power_off(unknown), None, "{unknown:02x?}");
+        }
+        let options = decode_power_off_options(&[0x21, 0x05, 2, 0x10, 0x11]);
+        assert_eq!(options, Some(vec![0x10, 0x11]));
+        for unknown in [
+            &[0x21, 0x05, 3, 0x10, 0x11][..],
+            &[0x21, 0x05],
+            &[0x21, 0x04, 0],
+        ] {
+            assert_eq!(decode_power_off_options(unknown), None, "{unknown:02x?}");
+        }
     }
 
     #[test]

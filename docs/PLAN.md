@@ -67,7 +67,8 @@ table) the function list. No other handshake is needed (measured).
 | Speak-to-Chat | `f6 0c` | `f7 0c V _` | **0 = on** |
 | its options | `fa 0c` | `fb 0c S T` | sensitivity, timeout |
 | Pause when removed | `f6 01` | `f7 01 V` | **0 = on** |
-| Auto power off | `26 05` | `27 05 V W` | `10` when taken off, `11` never |
+| Auto power off | `26 05` | `27 05 V W` | `10` when taken off, `11` never; W is the time picked last |
+| its options | `20 05` | `21 05 N V...` | XM5: `10` and `11`, no times |
 | General settings | `d6 dN` | `d7 dN 00 V` | **0 = on**; the name comes from `d0 dN 01` |
 | Voice guidance (table 2) | `46 01` | `47 01 V L` | **0 = on**, language |
 
@@ -103,7 +104,7 @@ marked yes have been sent to an XM5 and stuck. Sources: mos9527 (`HeadphonesV2.c
 | Multipoint | `d8 dN 00 V`, N found by name | mos9527; the layout in both | |
 | Voice guidance (table 2) | `48 01 V` | both | yes |
 | Connection priority | `e8 00 V`, V 0 or 1 | mos9527 | yes |
-| Auto power off | `28 05 V W` | W differs: mos9527 always 0, Gadgetbridge V for times, else 0 | |
+| Auto power off, `10` and `11` only | `28 05 V 00` | both; for times they disagree on the last value | yes |
 
 **Never:** factory reset, firmware, power off, pairing, playback. **Left out:** quick access (values unknown) and voice
 assistants other than the phone's own; a restore says that it skips them.
@@ -218,6 +219,16 @@ prefers. The XM5 announces it as `e9 00 V` and reads back the same, and no other
   quality first) and `71` (sound quality with two devices connected). earcup answers none of them; one that comes is an
   error.
 
+**Auto power off** (measured on the XM5, to never and back), `28 05 V W`, `10` = when taken off, `11` = never, for
+function `25`: `earcup set auto-power-off when-taken-off|never`. The XM5 asks nothing, announces it as `29 05 V W` and
+reads back the same; no other setting changes. That the headphones really stay on wasn't tried.
+
+- **Only what the headset offers.** earcup asks for the options first (`20 05`, not in backups). The XM5 has `10` and `11`
+  (measured), the same as a LinkBuds S, which takes the numbers of times but goes back to `10` (source: mos9527, issue 74).
+- **W** is the time picked last (source: mos9527 calls it `lastSelectPowerOffElements`). Both sources send 0 with `10` and
+  `11`. With times mos9527 still sends 0, and Gadgetbridge the time again, so times aren't on the list. If W is read as
+  anything but 0, earcup refuses, because a change would lose it.
+
 **Voice guidance** (measured on the XM5, off and back), `48 01 V` in table 2, **0 = on**, for function `41` or `42` of that
 table: `earcup set voice-guidance on|off`. It is the only change in table 2, and the list has the table in it: `48 01` in
 table 1 doesn't compile. The XM5 asks nothing, announces it as `49 01 V`, without the language, and reads back `47 01 V L`.
@@ -230,7 +241,7 @@ after it, which mos9527 describes too, is recognised as well. Tried without `94 
 1. **Reading and backups** (0.1). Done, except trying it on an XM6.
 2. **Changing settings**, as in section 4. Done on the XM5: the noise control mode, ambient level, focus on
    voice, noise button, equaliser, DSEE, Speak-to-Chat, pause when removed, touch panel, the phone's own voice
-   assistant, voice guidance and connection priority. Then auto power off and multipoint.
+   assistant, voice guidance, connection priority and auto power off. Then multipoint.
 3. **Restore** from a backup: show the differences, ask, then write only those.
 4. **KDE.** Not designed. Likely a Plasma widget that runs `earcup --json`. A daemon only if it has to follow changes
    live (the headset does send notifications while connected).
@@ -240,8 +251,14 @@ after it, which mos9527 describes too, is recognised as well. Tried without `94 
 - Firmware 2.5.1 is out; everything measured here is from 2.3.1. After an update: compare with the backup, record the
   replies again, and try each change again.
 - Whether the ambient level can be changed while noise control is off (unknown; refused for now).
-- Whether multipoint can be switched at all. A WF-LC900 wants an answer to an alert first (source: mos9527, pull request
-  64). On a LinkBuds S no write stuck, not even with alerts on (source: mos9527, issue 74).
+- Whether multipoint can be switched at all on the XM5 (`d8 d2 00 V`; not tried). From source:
+  - A WF-LC900 holds the change back and asks `07` first, because it drops all its connections (mos9527, pull request 64).
+    `06` is the same question with LDAC being disabled as well.
+  - Gadgetbridge (Codeberg, December 2026) always sends `98 00 06 01` after the change, for on and off, without waiting for
+    a question. It uses `d8 d1` for it, which on the XM5 is the touch panel.
+  - On a LinkBuds S no write stuck, not even with alerts on (mos9527, issue 74).
+  - So first find out which question the XM5 asks, with alerts on and no answer: with the touch panel, that changed nothing.
+    A yes to `06` or `07` has to be agreed first.
 - Whether the computer gets back to a music codec by itself after a change to stable connection (undone after about 15 s).
 - How two apps get along: what happens when Sony's app is connected at the same time (unknown).
 - Whether the levels can be read right after the ACK, without waiting 2 s for an announcement that doesn't come (not

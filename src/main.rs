@@ -16,7 +16,8 @@ use earcup::query::Table;
 use earcup::readout;
 use earcup::session::Session;
 use earcup::settings::{
-    Equalizer, NoiseButton, NoiseMode, Priority, Sensitivity, Settings, Timeout, rows, signed,
+    Equalizer, NoiseButton, NoiseMode, PowerOff, Priority, Sensitivity, Settings, Timeout, rows,
+    signed,
 };
 
 /// Read, back up and change the settings of Sony WH-1000XM headphones.
@@ -107,6 +108,8 @@ enum Setting {
     SpeakToChatTimeout { timeout: Timeout },
     /// Pause the music when you take the headphones off
     PauseWhenRemoved { state: Switch },
+    /// When the headphones switch themselves off
+    AutoPowerOff { when: PowerOff },
     /// The touch controls on the ear cup
     TouchPanel { state: Switch },
     /// Which voice assistant the headphones start
@@ -334,6 +337,10 @@ fn run(cli: &Cli) -> Result<(String, ExitCode)> {
                     let on = matches!(state, Switch::On);
                     let changed = change::set_pause_when_removed(&mut session, functions, on)?;
                     ("pause_when_removed", "Pause when removed", values(changed)?)
+                }
+                Setting::AutoPowerOff { when } => {
+                    let changed = change::set_auto_power_off(&mut session, functions, *when)?;
+                    ("auto_power_off", "Auto power off", values(changed)?)
                 }
                 Setting::TouchPanel { state } => {
                     let on = matches!(state, Switch::On);
