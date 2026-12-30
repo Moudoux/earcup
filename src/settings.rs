@@ -241,8 +241,8 @@ impl Settings {
                     timeout: config(3).and_then(timeout),
                 }
             }),
-            touch_panel: general(replies, "TOUCH_PANEL_SETTING").and_then(|(_, on)| on),
-            multipoint: general(replies, "MULTIPOINT_SETTING").and_then(|(_, on)| on),
+            touch_panel: general(replies, TOUCH_PANEL).and_then(|(_, on)| on),
+            multipoint: general(replies, MULTIPOINT).and_then(|(_, on)| on),
             pause_when_removed: value("pause_when_removed").and_then(on_is_zero),
             auto_power_off: value("auto_power_off").and_then(auto_power_off),
             voice_assistant: value("voice_assistant").and_then(voice_assistant),
@@ -585,15 +585,23 @@ fn voice_assistant(byte: u8) -> Option<&'static str> {
     })
 }
 
+/// The names of general settings that earcup knows.
+pub(crate) const TOUCH_PANEL: &str = "TOUCH_PANEL_SETTING";
+const MULTIPOINT: &str = "MULTIPOINT_SETTING";
+
+/// The name in the reply `d1 <subject> <type> <format> <length> <name> <length> <summary>`.
+pub(crate) fn general_name(info: &[u8]) -> Option<&[u8]> {
+    let length = usize::from(*info.get(4)?);
+    info.get(5..5 + length)
+}
+
 /// Finds a "general setting" by the name the headset gives it: which number means what
 /// differs between models. Returns its key and, if it is a switch, whether it is on.
 fn general(replies: &Replies, name: &str) -> Option<(String, Option<bool>)> {
     (1..=4).find_map(|n| {
         let key = format!("general_{n}");
-        // d1 <subject> <type> <format> <length> <name> <length> <summary>
         let info = &replies.get(&format!("{key}_name"))?.0;
-        let length = usize::from(*info.get(4)?);
-        if info.get(5..5 + length)? != name.as_bytes() {
+        if general_name(info)? != name.as_bytes() {
             return None;
         }
         // d7 <subject> <type> <value>; type 0 is a switch.
@@ -661,8 +669,8 @@ pub fn rows(replies: &Replies) -> Vec<(String, String)> {
         }
     }
     for (name, label, state) in [
-        ("TOUCH_PANEL_SETTING", "Touch panel", settings.touch_panel),
-        ("MULTIPOINT_SETTING", "Multipoint", settings.multipoint),
+        (TOUCH_PANEL, "Touch panel", settings.touch_panel),
+        (MULTIPOINT, "Multipoint", settings.multipoint),
     ] {
         if let (Some((key, _)), Some(state)) = (general(replies, name), state) {
             add(&key, label, Some(on(state)));

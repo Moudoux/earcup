@@ -72,7 +72,8 @@ table) the function list. No other handshake is needed (measured).
 | Voice guidance (table 2) | `46 01` | `47 01 V L` | **0 = on**, language |
 
 **General settings differ per model.** On the XM5 `d1` is the touch panel and `d2` multipoint (measured, by name).
-Gadgetbridge always uses `d2` for the touch panel, which here would switch multipoint.
+Gadgetbridge goes by number: its version 1 code uses `d2` for the touch panel, which here would switch multipoint, and
+its version 2 code uses `d1` for wide area tap, which here is the touch panel.
 
 **Equaliser presets.** Only the levels of the active preset can be read; there is no question for the others (source).
 Presets on the XM5: Off, eight fixed ones (`10`-`17`), Manual (`a0`), Custom 1 and 2 (`a1`, `a2`).
@@ -95,7 +96,10 @@ marked yes have been sent to an XM5 and stuck. Sources: mos9527 (`HeadphonesV2.c
 | DSEE | `e8 01 V` | both | yes |
 | Speak-to-Chat, its options | `f8 0c V 01`, `fc 0c S T` | both | yes |
 | Pause when removed | `f8 01 V` | both | yes |
-| Touch panel, multipoint | `d8 dN 00 V`, N found by name | both | |
+| Touch panel | `d8 dN 00 V`, N found by name | mos9527; the layout in both | yes, but it changes the voice assistant too |
+| Asking before a change, for the touch panel only | `94 00 00` | mos9527 | yes |
+| Yes to a question, `0a` and `0c` only | `98 00 M 01` | mos9527 | yes, `0a`; `0c` wasn't asked |
+| Multipoint | `d8 dN 00 V`, N found by name | mos9527; the layout in both | |
 | Voice guidance (table 2) | `48 01 V` | both | |
 | Connection priority | `e8 00 V` | mos9527 | |
 | Auto power off | `28 05 V W` | W differs: mos9527 always 0, Gadgetbridge V for times, else 0 | |
@@ -166,6 +170,33 @@ its listening modes). earcup doesn't ask; reading back is what counts.
 pause-when-removed on|off`. Another one that shares `f8` with the factory reset; only the pair `f8 01` is on the list.
 The XM5 announces it as `f9 01 V` and reads back the same. Auto power off when taken off doesn't change with it.
 
+**Touch panel** (measured on the XM5, off and back, with a side effect: see below), `d8 dN 00 V`, **0 = on**: `earcup set touch-panel on|off`. The 0 before the value is
+the type, a switch. earcup asks for the names (`d0 dN 01`) and takes the number called `TOUCH_PANEL_SETTING`. All of
+`d8 d1` to `d8 d4` are on the list, but nothing else than that name is looked for. Sent on its own, the XM5 refuses it: it
+acknowledges `d8 d1 00 01`, announces the old value (`d9 d1 00 00`) and keeps it (measured). It wants to ask first, see Alerts.
+
+**Alerts.** A headset with function `90` (the XM5 has it) can hold a change back and ask first.
+
+- **Turning them on:** `94 00 00`, which mos9527 sends on every connection. Without it, a LinkBuds S takes a change of its
+  assignable controls, repeats the old value and keeps it (source: mos9527, issue 74), which is what the XM5 does here.
+  That report gives the message as `94 01 00`; mos9527's code for this protocol version has 0 for the type.
+- **The question:** `99 00 M T`. M is the message: `0a` for switching the touch panel off, `0b` the same with a
+  reconnection, `0c` and `0d` for on, `06` and `07` for multipoint. T is 1 if it wants a yes or no.
+- **The answer:** `98 00 M A`, A 1 = yes, 0 = no. The change is held until then: a WF-LC900 does so when multipoint is
+  switched off, because that drops all its connections (source: mos9527, pull request 64).
+
+Measured on the XM5: after `94 00 00` (an ACK, no announcement), `d8 d1 00 01` gets the question `99 00 0a 01` instead of
+the old value, and without an answer the touch panel stays on. earcup sends `94 00 00` only right before it switches the
+touch panel. It says yes to `0a` when it was asked to switch it off, and to `0c` when on: typing the command is the
+agreement. Any other question gets no answer and is an error.
+Measured: after `98 00 0a 01` it announces `d9 d1 00 01` and the touch panel is off. Switching it on makes no question,
+only `d9 d1 00 00`. Whether `94 00 00` lasts longer than the connection isn't known.
+
+**The touch panel takes the voice assistant with it** (measured on the XM5). Switching the panel off also sets the voice
+assistant to none: `f9 04 ff` right after the announcement, and `f7 04 ff` from then on. Switching the panel on doesn't
+bring it back (it was `30`, the phone's own). That is probably what the question warns of. mos9527 sets it with `f8 04 V`,
+which isn't on the list. So `earcup set touch-panel` isn't finished: it has to say so, and to be able to undo it.
+
 ## 5. Steps
 
 1. **Reading and backups** (0.1). Done, except trying it on an XM6.
@@ -180,7 +211,8 @@ The XM5 announces it as `f9 01 V` and reads back the same. Auto power off when t
 - Firmware 2.5.1 is out; everything measured here is from 2.3.1. After an update: compare with the backup, record the
   replies again, and try each change again.
 - Whether the ambient level can be changed while noise control is off (unknown; refused for now).
-- Whether switching multipoint needs an answer to an alert from the headset (mos9527 listens for one).
+- Whether multipoint can be switched at all. A WF-LC900 wants an answer to an alert first (source: mos9527, pull request
+  64). On a LinkBuds S no write stuck, not even with alerts on (source: mos9527, issue 74).
 - How two apps get along: what happens when Sony's app is connected at the same time (unknown).
 - Whether the levels can be read right after the ACK, without waiting 2 s for an announcement that doesn't come (not
   tried).

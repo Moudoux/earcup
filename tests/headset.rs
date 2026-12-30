@@ -12,6 +12,7 @@ use earcup::backup::{Backup, differences, ensure, latest};
 use earcup::change::{
     Changed, ChatOption, ChatOptions, NoiseSetting, set_chat_option, set_dsee, set_levels,
     set_noise_button, set_noise_control, set_pause_when_removed, set_preset, set_speak_to_chat,
+    set_touch_panel,
 };
 use earcup::frame::{ACK, Decoder, Frame};
 use earcup::readout::{Bytes, Functions, Readout, Replies, identify, read};
@@ -49,6 +50,10 @@ struct FakeHeadset {
     changed: Vec<Vec<u8>>,
     /// The count and levels of the equaliser presets that were active before.
     levels: BTreeMap<u8, Vec<u8>>,
+    /// The question asked, and the change that waits for the answer.
+    held: Option<(u8, Vec<u8>)>,
+    /// Whether this connection said that the headset can ask questions.
+    alerts: bool,
     acks: usize,
     sent: usize,
 }
@@ -60,6 +65,10 @@ enum OnChange {
     MakeSilently,
     /// Acknowledge it and do nothing.
     Ignore,
+    /// Ask about the touch panel first, and make the change on a yes.
+    Ask,
+    /// Ask whether it may reconnect, which gets no answer.
+    AskToReconnect,
     /// Make it, and switch the mode too, as if the button was pressed meanwhile.
     MakeAndSwitchMode,
     /// Lose it once.
@@ -106,8 +115,47 @@ impl FakeHeadset {
 
     fn make(&mut self, change: &[u8]) {
         self.changed.push(change.to_vec());
+        if change == [0x94, 0x00, 0] {
+            self.alerts = true;
+            return;
+        }
+        if let [0x98, 0x00, message, 1] = *change {
+            let (asked, held) = self.held.take().expect("an answer needs a question");
+            assert_eq!(message, asked, "an answer to another question");
+            self.apply(&held);
+            return;
+        }
+        if let Some(on_change @ (OnChange::Ask | OnChange::AskToReconnect)) = self.changes {
+            let first = if on_change == OnChange::Ask {
+                0x0a
+            } else {
+                0x0b
+            };
+            let message = first + 2 * (1 - change[3]);
+            self.held = Some((message, change.to_vec()));
+            self.say(0x0c, &[0x99, 0x00, message, 1]);
+            return;
+        }
+        self.apply(change);
+    }
+
+    fn apply(&mut self, change: &[u8]) {
         if self.changes == Some(OnChange::Ignore) {
             return;
+        }
+        if change[0] == 0xd8 {
+            let ask = [0xd0, change[1], 1];
+            let (_, _, info) = self.replies.iter().find(|(_, q, _)| q == &ask).unwrap();
+            assert!(info[5..].starts_with(b"TOUCH_PANEL_SETTING"), "{info:02x?}");
+            if !self.alerts {
+                // As measured: it announces the old value, and keeps it.
+                let get = [0xd6, change[1]];
+                let (_, _, old) = self.replies.iter().find(|(_, q, _)| q == &get).unwrap();
+                let mut old = old.clone();
+                old[0] = 0xd9;
+                self.say(0x0c, &old);
+                return;
+            }
         }
         // A setting is asked for with the command two below the one that changes it.
         let get = [change[0] - 2, change[1]];
@@ -170,6 +218,9 @@ impl Link for &mut FakeHeadset {
                             frame.payload[..],
                             [0x68, 0x17, 1, 0..=1, 0..=1, 0..=1, 0..=20]
                                 | [0x68, 0x30, 1..=4]
+                                | [0x94, 0x00, 0]
+                                | [0x98, 0x00, 0x0a | 0x0c, 1]
+                                | [0xd8, 0xd1..=0xd4, 0, 0..=1]
                                 | [0xe8, 0x01, 0..=1]
                                 | [0xf8, 0x01, 0..=1]
                                 | [0xf8, 0x0c, 0..=1, 1]
@@ -304,11 +355,16 @@ fn refuses_the_older_protocol() {
     assert!(error.contains("older protocol"), "{error}");
 }
 
-#[test]
-fn settings_are_found_by_name_not_by_number() {
+/// The recording with the numbers of the touch panel and multipoint the other way around.
+fn with_names_swapped() -> String {
     let recording = XM5.replace("d0 d1 01 | d1 d1", "swap | d1 d1");
     let recording = recording.replace("d0 d2 01 | d1 d2", "d0 d1 01 | d1 d1");
-    let recording = recording.replace("swap | d1 d1", "d0 d2 01 | d1 d2");
+    recording.replace("swap | d1 d1", "d0 d2 01 | d1 d2")
+}
+
+#[test]
+fn settings_are_found_by_name_not_by_number() {
+    let recording = with_names_swapped();
     let mut headset = FakeHeadset::new(&recording).with(&[0xd6, 0xd1], Some(&[0xd7, 0xd1, 0, 1]));
     let settings = Settings::decode(&read_from(&mut headset).unwrap().replies);
     assert_eq!(
@@ -875,7 +931,7 @@ fn connected<'a, T>(
     headset: &'a mut FakeHeadset,
     change: impl FnOnce(&mut Session<&'a mut FakeHeadset>, &Functions) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    headset.expected = 0;
+    (headset.expected, headset.alerts, headset.held) = (0, false, None);
     let short = Duration::from_millis(20);
     let mut session = Session::new(headset).with_waits(short, short);
     let functions = identify(&mut session)?.functions;
@@ -1088,4 +1144,113 @@ fn pause_when_removed_needs_a_known_state_and_has_to_stick() {
     headset.changes = Some(OnChange::Ignore);
     let error = switch_pause(&mut headset, false).unwrap_err().to_string();
     assert!(error.contains("asked for off, but it has on"), "{error}");
+}
+
+fn switch_touch(headset: &mut FakeHeadset, on: bool) -> anyhow::Result<Changed<bool>> {
+    connected(headset, |session, functions| {
+        set_touch_panel(session, functions, on)
+    })
+}
+
+/// The fake also fails the test if the number isn't the touch panel's.
+#[test]
+fn switches_the_touch_panel_whichever_number_it_has() {
+    for (recording, sent) in [
+        (XM5.to_owned(), ["d8 d1 00 01", "d8 d1 00 00"]),
+        (with_names_swapped(), ["d8 d2 00 01", "d8 d2 00 00"]),
+    ] {
+        let before = read_from(&mut FakeHeadset::new(&recording)).unwrap();
+        for on_change in [OnChange::Make, OnChange::MakeSilently] {
+            let mut headset = FakeHeadset::new(&recording);
+            (headset.changes, headset.chatty) = (Some(on_change), true);
+            let changed = switch_touch(&mut headset, false).unwrap();
+            assert_eq!((changed.before, changed.after), (true, false));
+            headset.expected = 0;
+            let after = read_from(&mut headset).unwrap();
+            let expected = ["Touch panel", "on", "off"].map(str::to_owned);
+            assert_eq!(
+                differences(&before.replies, &after.replies),
+                [expected.into()]
+            );
+
+            switch_touch(&mut headset, true).unwrap();
+            let sent = ["94 00 00", sent[0], "94 00 00", sent[1]];
+            assert_eq!(headset.changed, sent.map(unhex));
+            headset.expected = 0;
+            let after = read_from(&mut headset).unwrap();
+            assert_eq!(differences(&before.replies, &after.replies), []);
+            assert_eq!(headset.acks, headset.sent, "every message gets one ACK");
+        }
+    }
+}
+
+#[test]
+fn a_question_about_the_touch_panel_gets_a_yes() {
+    let before = read_from(&mut FakeHeadset::new(XM5)).unwrap();
+    for chatty in [false, true] {
+        let mut headset = FakeHeadset::new(XM5);
+        (headset.changes, headset.chatty) = (Some(OnChange::Ask), chatty);
+        let changed = switch_touch(&mut headset, false).unwrap();
+        assert_eq!((changed.before, changed.after), (true, false));
+        let changed = switch_touch(&mut headset, true).unwrap();
+        assert_eq!((changed.before, changed.after), (false, true));
+        let sent = [
+            "94 00 00",
+            "d8 d1 00 01",
+            "98 00 0a 01",
+            "94 00 00",
+            "d8 d1 00 00",
+            "98 00 0c 01",
+        ];
+        assert_eq!(headset.changed, sent.map(unhex));
+        assert_eq!(headset.acks, headset.sent, "every message gets one ACK");
+        headset.expected = 0;
+        let after = read_from(&mut headset).unwrap();
+        assert_eq!(differences(&before.replies, &after.replies), []);
+    }
+}
+
+#[test]
+fn another_question_is_shown_and_not_answered() {
+    let mut headset = FakeHeadset::new(XM5);
+    headset.changes = Some(OnChange::AskToReconnect);
+    let error = format!("{:#}", switch_touch(&mut headset, false).unwrap_err());
+    let expected = "touch panel: the headset asks for a confirmation first (alert 0b, type 01), \
+                    which earcup doesn't give: asked for off, but it has on";
+    assert_eq!(error, expected);
+    assert_eq!(headset.changed, ["94 00 00", "d8 d1 00 01"].map(unhex));
+
+    // A headset that can't ask isn't told that it may.
+    let recording = XM5.replace(" 90 ff ", " 15 ff ");
+    let mut headset = FakeHeadset::new(&recording);
+    headset.changes = Some(OnChange::Make);
+    let error = format!("{:#}", switch_touch(&mut headset, false).unwrap_err());
+    assert!(error.contains("didn't keep the change"), "{error}");
+    assert_eq!(headset.changed, [unhex("d8 d1 00 01")]);
+}
+
+#[test]
+fn the_touch_panel_needs_a_known_state_and_has_to_stick() {
+    // The fake fails the test if any change is sent in the first four.
+    let changed = switch_touch(&mut FakeHeadset::new(XM5), true).unwrap();
+    assert_eq!((changed.before, changed.after), (true, true));
+
+    let mut odd = FakeHeadset::new(XM5).with(&[0xd6, 0xd1], Some(&unhex("d7 d1 01 00")));
+    let error = switch_touch(&mut odd, false).unwrap_err();
+    assert!(format!("{error:#}").contains("d7 d1 01 00"), "{error:#}");
+
+    // One letter less: another setting.
+    let other = "d1 d1 00 01 12 4f 55 43 48 5f 50 41 4e 45 4c 5f 53 45 54 54 49 4e 47 00";
+    let mut other = FakeHeadset::new(XM5).with(&[0xd0, 0xd1, 1], Some(&unhex(other)));
+    let error = switch_touch(&mut other, false).unwrap_err().to_string();
+    assert!(error.contains("no setting for a touch panel"), "{error}");
+
+    let mut quiet = FakeHeadset::new(XM5).with(&[0xd0, 0xd1, 1], None);
+    assert!(switch_touch(&mut quiet, false).is_err());
+
+    let mut headset = FakeHeadset::new(XM5);
+    headset.changes = Some(OnChange::Ignore);
+    let error = format!("{:#}", switch_touch(&mut headset, false).unwrap_err());
+    let expected = "touch panel: the headset didn't keep the change: asked for off, but it has on";
+    assert_eq!(error, expected);
 }

@@ -105,6 +105,8 @@ enum Setting {
     SpeakToChatTimeout { timeout: Timeout },
     /// Pause the music when you take the headphones off
     PauseWhenRemoved { state: Switch },
+    /// The touch controls on the ear cup
+    TouchPanel { state: Switch },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -311,6 +313,11 @@ fn run(cli: &Cli) -> Result<(String, ExitCode)> {
                     let on = matches!(state, Switch::On);
                     let changed = change::set_pause_when_removed(&mut session, functions, on)?;
                     ("pause_when_removed", "Pause when removed", values(changed)?)
+                }
+                Setting::TouchPanel { state } => {
+                    let on = matches!(state, Switch::On);
+                    let changed = change::set_touch_panel(&mut session, functions, on)?;
+                    ("touch_panel", "Touch panel", values(changed)?)
                 }
             };
             let (old, new) = (changed.before, changed.after);

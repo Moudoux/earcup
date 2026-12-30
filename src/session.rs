@@ -11,13 +11,60 @@ use anyhow::{Context, Result, bail};
 
 use crate::change::Change;
 use crate::frame::{ACK, Decoder, Frame};
-use crate::query::Query;
+use crate::query::{Query, Table};
 
 /// A connection to the headset. `receive` fails with `TimedOut` or `WouldBlock` when nothing
 /// came in time, and returns 0 when the headset closed the connection.
 pub trait Link {
     fn send(&mut self, bytes: &[u8]) -> io::Result<()>;
     fn receive(&mut self, buffer: &mut [u8], timeout: Duration) -> io::Result<usize>;
+}
+
+/// A question from the headset about a change, `99 00 <message> <type>`. It keeps the old value
+/// until it's answered. [`Change::answer_to`] has the few that earcup answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Alert {
+    pub message: u8,
+    /// 1 if it wants a yes or no.
+    pub kind: u8,
+}
+
+impl Alert {
+    pub(crate) const TOUCH_PANEL_OFF: Self = Self {
+        message: 0x0a,
+        kind: 1,
+    };
+    pub(crate) const TOUCH_PANEL_ON: Self = Self {
+        message: 0x0c,
+        kind: 1,
+    };
+
+    fn read(frame: &Frame) -> Option<Self> {
+        match frame.payload[..] {
+            [0x99, 0x00, message, kind] if frame.kind == Table::One as u8 => {
+                Some(Self { message, kind })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// What the headset said about a change so far.
+#[derive(Default)]
+struct Heard {
+    announced: bool,
+    alert: Option<Alert>,
+}
+
+impl Heard {
+    fn take(&mut self, change: &Change, frame: &Frame) {
+        self.announced |= change.is_announced_by(frame.kind, &frame.payload);
+        self.alert = self.alert.or(Alert::read(frame));
+    }
+
+    fn answer(&self, change: &Change) -> Option<Change> {
+        self.alert.and_then(|alert| change.answer_to(alert))
+    }
 }
 
 /// How often a message is sent when no ACK comes.
@@ -102,15 +149,29 @@ impl<L: Link> Session<L> {
     /// Sends a change. It is taken once the headset acknowledged it, but only reading the
     /// setting again tells whether it was made. The WH-1000XM5 announces it right after the
     /// ACK (but not the levels of the equaliser), so this waits for that, or until the time is up.
-    pub fn change(&mut self, change: &Change) -> Result<()> {
+    ///
+    /// Says yes, once, if the headset asks a question that belongs to the change. Returns the
+    /// question that is left unanswered, if any.
+    pub fn change(&mut self, change: &Change) -> Result<Option<Alert>> {
+        let mut heard = Heard::default();
+        self.deliver(change, change, &mut heard)?;
+        if let Some(answer) = heard.answer(change) {
+            heard.alert = None;
+            self.deliver(&answer, change, &mut heard)?;
+        }
+        Ok(heard.alert)
+    }
+
+    /// Sends a message, and listens until `change` is announced, there is a question to answer,
+    /// or the time is up.
+    fn deliver(&mut self, message: &Change, change: &Change, heard: &mut Heard) -> Result<()> {
         let request = Frame {
-            kind: change.table() as u8,
+            kind: message.table() as u8,
             seq: self.seq,
-            payload: change.payload().to_vec(),
+            payload: message.payload().to_vec(),
         };
         let expected = 1 - self.seq;
         let mut acknowledged = false;
-        let mut announced = false;
 
         // Sending it again is harmless: it says what the setting is to be, not a step.
         for _ in 0..SENDS {
@@ -118,7 +179,7 @@ impl<L: Link> Session<L> {
             let until = Instant::now() + self.ack_wait;
             while !acknowledged && let Some(frame) = self.next(until)? {
                 acknowledged = frame.kind == ACK && frame.seq == expected;
-                announced |= change.is_announced_by(frame.kind, &frame.payload);
+                heard.take(change, &frame);
             }
             if acknowledged {
                 break;
@@ -130,8 +191,11 @@ impl<L: Link> Session<L> {
         self.seq = expected;
 
         let until = Instant::now() + self.reply_wait;
-        while !announced && let Some(frame) = self.next(until)? {
-            announced = change.is_announced_by(frame.kind, &frame.payload);
+        while !heard.announced
+            && heard.answer(change).is_none()
+            && let Some(frame) = self.next(until)?
+        {
+            heard.take(change, &frame);
         }
         Ok(())
     }

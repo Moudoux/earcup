@@ -154,6 +154,43 @@ pub const PAUSE_WHEN_REMOVED: Item = Item::setting(
     Query::new(Table::One, 0xf6, 0x01),
 );
 
+/// The "general settings": the question for the name of each, and for its value. Which number is
+/// which setting differs between models, so go by the name.
+pub const GENERAL: [(Item, Item); 4] = [
+    (
+        Item::setting(
+            "general_1_name",
+            &[0xd1],
+            Query::in_english(Table::One, 0xd0, 0xd1),
+        ),
+        Item::setting("general_1", &[0xd1], Query::new(Table::One, 0xd6, 0xd1)),
+    ),
+    (
+        Item::setting(
+            "general_2_name",
+            &[0xd2],
+            Query::in_english(Table::One, 0xd0, 0xd2),
+        ),
+        Item::setting("general_2", &[0xd2], Query::new(Table::One, 0xd6, 0xd2)),
+    ),
+    (
+        Item::setting(
+            "general_3_name",
+            &[0xd3],
+            Query::in_english(Table::One, 0xd0, 0xd3),
+        ),
+        Item::setting("general_3", &[0xd3], Query::new(Table::One, 0xd6, 0xd3)),
+    ),
+    (
+        Item::setting(
+            "general_4_name",
+            &[0xd4],
+            Query::in_english(Table::One, 0xd0, 0xd4),
+        ),
+        Item::setting("general_4", &[0xd4], Query::new(Table::One, 0xd6, 0xd4)),
+    ),
+];
+
 const ANY_PRESET_EQ: &[u8] = &[0x50, 0x52, 0x57];
 
 /// The equaliser: the active preset and its levels. The other presets' can't be asked for.
@@ -213,30 +250,14 @@ pub const ITEMS: &[Item] = {
         Item::setting("auto_power_off", &[0x24], Query::new(One, 0x26, 0x04)).unless(&[0x25]),
         Item::setting("voice_assistant", &[0xf4], Query::new(One, 0xf6, 0x04)),
         Item::setting("quick_access", &[0xfd], Query::new(One, 0xf6, 0x0d)),
-        Item::setting(
-            "general_1_name",
-            &[0xd1],
-            Query::in_english(One, 0xd0, 0xd1),
-        ),
-        Item::setting("general_1", &[0xd1], Query::new(One, 0xd6, 0xd1)),
-        Item::setting(
-            "general_2_name",
-            &[0xd2],
-            Query::in_english(One, 0xd0, 0xd2),
-        ),
-        Item::setting("general_2", &[0xd2], Query::new(One, 0xd6, 0xd2)),
-        Item::setting(
-            "general_3_name",
-            &[0xd3],
-            Query::in_english(One, 0xd0, 0xd3),
-        ),
-        Item::setting("general_3", &[0xd3], Query::new(One, 0xd6, 0xd3)),
-        Item::setting(
-            "general_4_name",
-            &[0xd4],
-            Query::in_english(One, 0xd0, 0xd4),
-        ),
-        Item::setting("general_4", &[0xd4], Query::new(One, 0xd6, 0xd4)),
+        GENERAL[0].0,
+        GENERAL[0].1,
+        GENERAL[1].0,
+        GENERAL[1].1,
+        GENERAL[2].0,
+        GENERAL[2].1,
+        GENERAL[3].0,
+        GENERAL[3].1,
         Item::setting("voice_guidance", &[0x41, 0x42], Query::new(Two, 0x46, 0x01)),
         Item::setting(
             "voice_guidance_volume",

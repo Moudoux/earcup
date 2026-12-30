@@ -8,11 +8,11 @@ use std::str::FromStr;
 use anyhow::{Context, Result, bail};
 
 use crate::query::{
-    DSEE, EQ, EQ_BANDS, EQ_CAPABILITY, Item, NOISE_BUTTON, NOISE_CONTROL, PAUSE_WHEN_REMOVED,
-    SPEAK_TO_CHAT, SPEAK_TO_CHAT_CONFIG, Table,
+    DSEE, EQ, EQ_BANDS, EQ_CAPABILITY, GENERAL, Item, NOISE_BUTTON, NOISE_CONTROL,
+    PAUSE_WHEN_REMOVED, SPEAK_TO_CHAT, SPEAK_TO_CHAT_CONFIG, Table,
 };
 use crate::readout::{Functions, to_hex};
-use crate::session::{Link, Session};
+use crate::session::{Alert, Link, Session};
 use crate::settings::{
     self, EqBand, EqLayout, Equalizer, NoiseButton, NoiseControl, NoiseMode, Preset, Sensitivity,
     Timeout,
@@ -25,6 +25,9 @@ const fn is_allowed(command: u8, subject: u8) -> bool {
         (0x58, 0x00) // equaliser
             | (0x68, 0x17) // noise control
             | (0x68, 0x30) // noise button
+            | (0x94, 0x00) // asking before some changes
+            | (0x98, 0x00) // yes, for the touch panel only
+            | (0xd8, 0xd1..=0xd4) // general settings, for the touch panel only
             | (0xe8, 0x01) // DSEE
             | (0xf8, 0x01) // pause when removed
             | (0xf8, 0x0c) // Speak-to-Chat
@@ -102,6 +105,37 @@ impl Change {
     /// 0 is on.
     fn pause_when_removed(on: bool) -> Self {
         Self::new::<0xf8, 0x01>(&[u8::from(!on)])
+    }
+
+    /// Tells the headset that it can ask before it makes a change. 0 is on. Not a setting, but
+    /// without it the WH-1000XM5 refuses to switch the touch panel off.
+    fn alerts() -> Self {
+        Self::new::<0x94, 0x00>(&[0])
+    }
+
+    /// Yes to a question that belongs to this change: whoever asked for the change agreed to it.
+    /// `None` for all others, such as those before the headset drops its connections.
+    pub(crate) fn answer_to(&self, alert: Alert) -> Option<Self> {
+        let message = match (&self.bytes[..], alert) {
+            // The general setting is the touch panel: off, and on.
+            ([0xd8, _, 0, 1], Alert::TOUCH_PANEL_OFF) => Alert::TOUCH_PANEL_OFF.message,
+            ([0xd8, _, 0, 0], Alert::TOUCH_PANEL_ON) => Alert::TOUCH_PANEL_ON.message,
+            _ => return None,
+        };
+        Some(Self::new::<0x98, 0x00>(&[message, 1]))
+    }
+
+    /// Switches a general setting. Which one a number is differs between models, so ask the
+    /// headset for its name first. The type is 0, a switch, and then 0 is on.
+    fn general(subject: u8, on: bool) -> Option<Self> {
+        let values = [0, u8::from(!on)];
+        Some(match subject {
+            0xd1 => Self::new::<0xd8, 0xd1>(&values),
+            0xd2 => Self::new::<0xd8, 0xd2>(&values),
+            0xd3 => Self::new::<0xd8, 0xd3>(&values),
+            0xd4 => Self::new::<0xd8, 0xd4>(&values),
+            _ => return None,
+        })
     }
 
     fn chat_options(wanted: ChatOptions) -> Self {
@@ -442,6 +476,47 @@ pub fn set_pause_when_removed<L: Link>(
     )
 }
 
+/// The function of a headset that can ask before it makes a change.
+const ALERTS: u8 = 0x90;
+
+/// Switches the touch panel on or off, and reads it back.
+///
+/// It is found by the name the headset gives it: on the WH-1000XM5 the next number is multipoint.
+pub fn set_touch_panel<L: Link>(
+    session: &mut Session<L>,
+    functions: &Functions,
+    on: bool,
+) -> Result<Changed<bool>> {
+    let whole = |reply: &[u8]| Some(reply.to_vec());
+    for (name, value) in &GENERAL {
+        if !name.applies(functions.of(Table::One)) {
+            continue;
+        }
+        let info = current(session, functions, name, whole)?;
+        if settings::general_name(&info) != Some(settings::TOUCH_PANEL.as_bytes()) {
+            continue;
+        }
+        let subject = value.query.payload()[1];
+        let change = Change::general(subject, on).context("not a general setting")?;
+        let decode = |reply: &[u8]| decode_general(subject, reply);
+        let before = current(session, functions, value, decode)?;
+        let wanted = OnOff(on);
+        let changed = if wanted == before {
+            let after = before;
+            Changed { before, after }
+        } else {
+            if functions.of(Table::One).contains(&ALERTS) {
+                let sent = session.change(&Change::alerts());
+                sent.context("the touch panel hasn't changed")?;
+            }
+            let made = make(session, value, decode, &change, before, wanted);
+            made.context("touch panel")?
+        };
+        return Ok(changed.map(|state| state.0));
+    }
+    bail!("nothing changed: the headset has no setting for a touch panel")
+}
+
 /// Makes a change that switches something on or off, unless it already is.
 fn switch<L: Link>(
     session: &mut Session<L>,
@@ -499,10 +574,16 @@ fn make<L: Link, T: PartialEq + Display>(
 ) -> Result<Changed<T>> {
     let name = item.key.replace('_', " ");
     let unsure = || format!("the {name} may or may not have changed; `earcup` shows it");
-    session.change(change).with_context(unsure)?;
+    let alert = session.change(change).with_context(unsure)?;
     let reply = session.ask(&item.query).with_context(unsure)?;
     let after = reply.as_deref().and_then(&decode).with_context(unsure)?;
     if after != wanted {
+        if let Some(Alert { message, kind }) = alert {
+            bail!(
+                "the headset asks for a confirmation first (alert {message:02x}, type {kind:02x}), \
+                 which earcup doesn't give: asked for {wanted}, but it has {after}"
+            );
+        }
         bail!("the headset didn't keep the change: asked for {wanted}, but it has {after}");
     }
     Ok(Changed { before, after })
@@ -556,6 +637,14 @@ fn decode_pause(reply: &[u8]) -> Option<OnOff> {
     }
 }
 
+/// The reply about a general setting that is a switch, likewise.
+fn decode_general(subject: u8, reply: &[u8]) -> Option<OnOff> {
+    match *reply {
+        [0xd7, about, 0, value] if about == subject => settings::on_is_zero(value).map(OnOff),
+        _ => None,
+    }
+}
+
 /// The reply to [`SPEAK_TO_CHAT_CONFIG`], likewise.
 fn decode_chat_options(reply: &[u8]) -> Option<ChatOptions> {
     match *reply {
@@ -579,6 +668,12 @@ mod tests {
                     (0x58, 0x00),
                     (0x68, 0x17),
                     (0x68, 0x30),
+                    (0x94, 0x00),
+                    (0x98, 0x00),
+                    (0xd8, 0xd1),
+                    (0xd8, 0xd2),
+                    (0xd8, 0xd3),
+                    (0xd8, 0xd4),
                     (0xe8, 0x01),
                     (0xf8, 0x01),
                     (0xf8, 0x0c),
@@ -707,6 +802,56 @@ mod tests {
             &[0xf7, 0x0c, 1],
         ] {
             assert_eq!(decode_pause(unknown), None, "{unknown:02x?}");
+        }
+    }
+
+    #[test]
+    fn general_messages_read_back_the_same() {
+        for subject in 0..=255 {
+            for (on, value) in [(true, 0), (false, 1)] {
+                let Some(change) = Change::general(subject, on) else {
+                    assert!(!(0xd1..=0xd4).contains(&subject));
+                    continue;
+                };
+                assert_eq!(change.payload(), [0xd8, subject, 0, value]);
+                let reply = [0xd7, subject, 0, value];
+                assert_eq!(decode_general(subject, &reply), Some(OnOff(on)));
+                assert!(change.is_announced_by(0x0c, &[0xd9, subject, 0, value]));
+            }
+        }
+        for unknown in [
+            &[0xd7, 0xd1, 0, 2][..],
+            &[0xd7, 0xd1, 1, 0],
+            &[0xd7, 0xd2, 0, 0],
+            &[0xd7, 0xd1, 0],
+            &[0xd7, 0xd1, 0, 0, 0],
+        ] {
+            assert_eq!(decode_general(0xd1, unknown), None, "{unknown:02x?}");
+        }
+    }
+
+    #[test]
+    fn only_the_questions_about_the_touch_panel_get_a_yes() {
+        let general = |on| Change::general(0xd1, on).unwrap();
+        for message in 0..=255 {
+            for kind in 0..=3 {
+                let alert = Alert { message, kind };
+                for (change, expected) in [
+                    (general(false), Some(0x0a)),
+                    (general(true), Some(0x0c)),
+                    (Change::dsee(false), None),
+                    (Change::pause_when_removed(false), None),
+                    (Change::preset(Preset(0xa0)), None),
+                    (Change::alerts(), None),
+                ] {
+                    let answer = change.answer_to(alert);
+                    if kind == 1 && expected == Some(message) {
+                        assert_eq!(answer.unwrap().payload(), [0x98, 0x00, message, 1]);
+                    } else {
+                        assert_eq!(answer, None, "{change:02x?} {alert:02x?}");
+                    }
+                }
+            }
         }
     }
 
