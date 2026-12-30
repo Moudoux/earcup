@@ -1,10 +1,11 @@
-//! Restoring a backup: which settings differ, in which order they go back, and what can't be
-//! restored. It has no messages of its own: everything is changed, and read back, by the functions
-//! of `change.rs`.
+//! Restoring a backup: which settings differ, and what can't be restored. Also the order in which
+//! several changes are made, and making them, which `apply.rs` uses too. It has no messages of its
+//! own: everything is changed, and read back, by the functions of `change.rs`.
 
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
 
 use crate::backup::settings_only;
 use crate::change::{
@@ -12,6 +13,7 @@ use crate::change::{
     decode_dsee, decode_guidance, decode_noise_control, decode_pause, decode_preset,
     decode_priority, decode_speak_to_chat,
 };
+use crate::failure::{self, Failure, Kind};
 use crate::query;
 use crate::readout::{Functions, Replies, to_hex};
 use crate::session::{Link, Session};
@@ -20,13 +22,25 @@ use crate::settings::{
     Priority, TOUCH_PANEL, general_name, on_is_zero,
 };
 
-/// A setting to restore, with its values as people read them.
+/// A setting to change, with its values as people read them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Planned {
     pub label: &'static str,
     pub now: String,
-    pub backup: String,
+    pub wanted: String,
     step: Step,
+}
+
+impl Planned {
+    /// Its name in [`settings::Settings`].
+    pub const fn setting(&self) -> &'static str {
+        self.step.setting()
+    }
+
+    /// What is asked for, in the shape of [`settings::Settings`].
+    pub fn to_json(&self) -> Value {
+        self.step.to_json()
+    }
 }
 
 /// A setting that differs, but that earcup can't restore.
@@ -44,7 +58,7 @@ pub struct Plan {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Step {
+pub(crate) enum Step {
     NoiseButton(NoiseButton),
     Dsee(bool),
     SpeakToChat(bool),
@@ -67,7 +81,6 @@ impl Plan {
         let mut plan = Self::default();
         let all = Compared { backup, now };
 
-        // These don't depend on each other.
         let button = |r: &[u8]| match *r {
             [0x67, 0x30, value] => settings::noise_button(value),
             _ => None,
@@ -114,13 +127,17 @@ impl Plan {
             noise,
             Step::NoiseControl,
         );
-        // Switching the panel off sets the assistant to none, so the panel goes first.
         plan.touch_panel_and_assistant(&all);
-        // It can reset the connection, and multipoint always drops it.
         plan.connection_priority(&all);
         plan.general(&all, MULTIPOINT, "Multipoint", Step::Multipoint);
         plan.others(&all);
+        plan.sort();
         plan
+    }
+
+    /// Puts the changes in the order they have to be made.
+    pub(crate) fn sort(&mut self) {
+        self.changes.sort_by_key(|change| change.step.order());
     }
 
     /// Whether the headset drops all its Bluetooth connections for one of the changes.
@@ -140,11 +157,11 @@ impl Plan {
         self.skipped.push(Skipped { label, reason });
     }
 
-    fn change(&mut self, label: &'static str, now: String, backup: String, step: Step) {
+    pub(crate) fn change(&mut self, label: &'static str, now: String, wanted: String, step: Step) {
         self.changes.push(Planned {
             label,
             now,
-            backup,
+            wanted,
             step,
         });
     }
@@ -418,7 +435,7 @@ fn unknown_now(reply: &[u8]) -> String {
     )
 }
 
-fn on_off(on: bool) -> String {
+pub(crate) fn on_off(on: bool) -> String {
     if on { "on" } else { "off" }.to_owned()
 }
 
@@ -469,6 +486,81 @@ enum Outcome {
 }
 
 impl Step {
+    /// When it's its turn.
+    const fn order(&self) -> u8 {
+        match self {
+            // These don't depend on each other.
+            Self::NoiseButton(_) => 0,
+            Self::Dsee(_) => 1,
+            Self::SpeakToChat(_) => 2,
+            Self::ChatOptions(_) => 3,
+            Self::PauseWhenRemoved(_) => 4,
+            Self::AutoPowerOff(_) => 5,
+            Self::VoiceGuidance(_) => 6,
+            Self::Equaliser(..) => 7,
+            Self::NoiseControl(_) => 8,
+            // Switching the panel off sets the assistant to none, so the panel goes first.
+            Self::TouchPanel(_) => 9,
+            Self::PhoneAssistant => 10,
+            // It can reset the connection, and multipoint always drops it.
+            Self::ConnectionPriority(_) => 11,
+            Self::Multipoint(_) => 12,
+        }
+    }
+
+    const fn setting(&self) -> &'static str {
+        match self {
+            Self::NoiseButton(_) => "noise_button",
+            Self::Dsee(_) => "dsee",
+            Self::SpeakToChat(_) | Self::ChatOptions(_) => "speak_to_chat",
+            Self::PauseWhenRemoved(_) => "pause_when_removed",
+            Self::AutoPowerOff(_) => "auto_power_off",
+            Self::VoiceGuidance(_) => "voice_guidance",
+            Self::Equaliser(..) => "equalizer",
+            Self::NoiseControl(_) => "noise_control",
+            Self::TouchPanel(_) => "touch_panel",
+            Self::PhoneAssistant => "voice_assistant",
+            Self::ConnectionPriority(_) => "connection_priority",
+            Self::Multipoint(_) => "multipoint",
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        match self {
+            Self::NoiseButton(button) => json!(button),
+            Self::Dsee(on)
+            | Self::PauseWhenRemoved(on)
+            | Self::VoiceGuidance(on)
+            | Self::TouchPanel(on)
+            | Self::Multipoint(on) => json!(on),
+            Self::SpeakToChat(on) => json!({"on": on}),
+            Self::ChatOptions(ChatOptions {
+                sensitivity,
+                timeout,
+            }) => json!({"sensitivity": sensitivity, "timeout": timeout}),
+            Self::AutoPowerOff(when) => json!(settings::auto_power_off(*when as u8)),
+            Self::ConnectionPriority(priority) => {
+                json!(settings::connection_priority(*priority as u8))
+            }
+            Self::PhoneAssistant => json!(settings::PHONE_ASSISTANT),
+            Self::NoiseControl(noise) => json!(noise),
+            Self::Equaliser(preset, levels) => {
+                let mut json = json!({"preset": preset});
+                let mut bands = Vec::new();
+                for BandLevel { band, level } in levels {
+                    match band {
+                        EqBand::ClearBass => json["clear_bass"] = json!(level),
+                        EqBand::Hz(hz) => bands.push(json!({"hz": hz, "level": level})),
+                    }
+                }
+                if !bands.is_empty() {
+                    json["bands"] = json!(bands);
+                }
+                json
+            }
+        }
+    }
+
     fn make<L: Link>(&self, session: &mut Session<L>, functions: &Functions) -> Result<Outcome> {
         match self {
             Self::NoiseButton(button) => {
@@ -541,7 +633,10 @@ impl Step {
             _ => true,
         };
         if !is_made {
-            bail!("the headset came back with the old value");
+            bail!(Failure::new(
+                Kind::NotKept,
+                "the headset came back with the old value"
+            ));
         }
         Ok(())
     }
@@ -625,9 +720,14 @@ pub fn restore<L: Link>(
                 step.check(&mut session, &functions)
             });
             is_lost = checked.is_err();
-            result = checked
-                .map(|()| Outcome::Done)
-                .context("it may or may not have changed");
+            result = checked.map(|()| Outcome::Done).map_err(|error| {
+                // The old value, still there when the time was up, is an answer too.
+                let kind = match failure::kind(&error) {
+                    Kind::NotKept => Kind::NotKept,
+                    _ => Kind::Unsure,
+                };
+                error.context(Failure::new(kind, "it may or may not have changed"))
+            });
         }
         match result {
             Ok(_) => restored.done.push(change),

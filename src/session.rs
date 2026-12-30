@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 
 use crate::change::Change;
+use crate::failure::{Failure, Kind};
 use crate::frame::{ACK, Decoder, Frame};
 use crate::query::{Query, Table};
 
@@ -70,6 +71,10 @@ impl Heard {
     fn answer(&self, change: &Change) -> Option<Change> {
         self.alert.and_then(|alert| change.answer_to(alert))
     }
+}
+
+fn lost(message: &str) -> Failure {
+    Failure::new(Kind::ConnectionLost, message)
 }
 
 /// How often a message is sent when no ACK comes.
@@ -139,7 +144,7 @@ impl<L: Link> Session<L> {
             }
         }
         if !acknowledged && reply.is_none() {
-            bail!("the headset doesn't respond");
+            bail!(lost("the headset doesn't respond"));
         }
         self.seq = expected;
 
@@ -202,7 +207,7 @@ impl<L: Link> Session<L> {
             }
         }
         if !acknowledged {
-            bail!("the headset doesn't respond");
+            bail!(lost("the headset doesn't respond"));
         }
         self.seq = expected;
 
@@ -219,7 +224,7 @@ impl<L: Link> Session<L> {
     fn send(&mut self, frame: &Frame) -> Result<()> {
         self.log('>', frame);
         let sent = self.link.send(&frame.encode());
-        sent.context("lost the connection to the headset")
+        sent.context(lost("lost the connection to the headset"))
     }
 
     /// The next message, acknowledged if it needs to be, or `None` when the time is up.
@@ -242,14 +247,14 @@ impl<L: Link> Session<L> {
             }
             let mut buffer = [0; 1024];
             match self.link.receive(&mut buffer, left) {
-                Ok(0) => bail!("the headset closed the connection"),
+                Ok(0) => bail!(lost("the headset closed the connection")),
                 Ok(n) => self.decoder.push(&buffer[..n]),
                 Err(e)
                     if matches!(
                         e.kind(),
                         ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::Interrupted
                     ) => {}
-                Err(e) => return Err(e).context("lost the connection to the headset"),
+                Err(e) => return Err(e).context(lost("lost the connection to the headset")),
             }
         }
     }
@@ -257,7 +262,7 @@ impl<L: Link> Session<L> {
     fn log(&self, direction: char, frame: &Frame) {
         if self.trace {
             let payload = crate::readout::to_hex(&frame.payload);
-            eprintln!("{direction} {:02x} {} {payload}", frame.kind, frame.seq);
+            crate::note!("{direction} {:02x} {} {payload}", frame.kind, frame.seq);
         }
     }
 }

@@ -7,6 +7,7 @@ use std::str::FromStr;
 
 use anyhow::{Context, Result, bail};
 
+use crate::failure::{Failure, Kind};
 use crate::query::{
     AUTO_POWER_OFF, AUTO_POWER_OFF_OPTIONS, CONNECTION_PRIORITY, DSEE, EQ, EQ_BANDS, EQ_CAPABILITY,
     GENERAL, Item, NOISE_BUTTON, NOISE_CONTROL, PAUSE_WHEN_REMOVED, SPEAK_TO_CHAT,
@@ -228,12 +229,21 @@ impl Change {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AmbientLevel(u8);
 
+impl AmbientLevel {
+    pub(crate) const LOWEST: u8 = 1;
+    pub(crate) const HIGHEST: u8 = 20;
+
+    pub(crate) fn contains(level: u8) -> bool {
+        (Self::LOWEST..=Self::HIGHEST).contains(&level)
+    }
+}
+
 impl FromStr for AmbientLevel {
     type Err = &'static str;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         match text.parse() {
-            Ok(level @ 1..=20) => Ok(Self(level)),
+            Ok(level @ Self::LOWEST..=Self::HIGHEST) => Ok(Self(level)),
             _ => Err("the level is a number from 1 to 20"),
         }
     }
@@ -647,6 +657,20 @@ pub fn set_auto_power_off<L: Link>(
     make(session, item, decode_power_off, &change, before, wanted)
 }
 
+/// Which options for [`set_auto_power_off`] the headset lists, by number. `None` if it has none or
+/// they can't be read.
+pub(crate) fn power_off_options<L: Link>(
+    session: &mut Session<L>,
+    functions: &Functions,
+) -> Result<Option<Vec<u8>>> {
+    let item = &AUTO_POWER_OFF_OPTIONS;
+    if !item.applies(functions.of(item.query.table())) {
+        return Ok(None);
+    }
+    let reply = session.ask(&item.query)?;
+    Ok(reply.as_deref().and_then(decode_power_off_options))
+}
+
 /// The function of a headset that can ask before it makes a change.
 const ALERTS: u8 = 0x90;
 
@@ -672,7 +696,7 @@ pub fn set_touch_panel<L: Link>(
 
 /// The connection was lost after a yes to the headset's question.
 #[derive(Debug)]
-struct Dropped;
+pub(crate) struct Dropped;
 
 impl Display for Dropped {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -870,7 +894,10 @@ fn make<L: Link, T: PartialEq + Display>(
     wanted: T,
 ) -> Result<Changed<T>> {
     let name = item.key.replace('_', " ");
-    let unsure = || format!("the {name} may or may not have changed; `earcup` shows it");
+    let unsure = || {
+        let message = format!("the {name} may or may not have changed; `earcup` shows it");
+        Failure::new(Kind::Unsure, message)
+    };
     let changed = session.change(change);
     let read = changed.and_then(|alert| Ok((alert, session.ask(&item.query)?)));
     let (alert, reply) = read.map_err(|error| {
@@ -883,12 +910,15 @@ fn make<L: Link, T: PartialEq + Display>(
     let after = reply.as_deref().and_then(&decode).with_context(unsure)?;
     if after != wanted {
         if let Some(Alert { message, kind }) = alert {
-            bail!(
+            let message = format!(
                 "the headset asks for a confirmation first (alert {message:02x}, type {kind:02x}), \
                  which earcup doesn't give: asked for {wanted}, but it has {after}"
             );
+            bail!(Failure::new(Kind::Question, message));
         }
-        bail!("the headset didn't keep the change: asked for {wanted}, but it has {after}");
+        let message =
+            format!("the headset didn't keep the change: asked for {wanted}, but it has {after}");
+        bail!(Failure::new(Kind::NotKept, message));
     }
     Ok(Changed { before, after })
 }
@@ -900,7 +930,7 @@ pub(crate) fn decode_noise_control(reply: &[u8]) -> Option<NoiseControl> {
 }
 
 /// The reply to [`NOISE_BUTTON`], likewise.
-fn decode_button(reply: &[u8]) -> Option<NoiseButton> {
+pub(crate) fn decode_button(reply: &[u8]) -> Option<NoiseButton> {
     match *reply {
         [0x67, 0x30, value] => settings::noise_button(value),
         _ => None,

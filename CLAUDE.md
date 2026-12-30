@@ -23,6 +23,7 @@ update it when a decision changes.
 - **Match general settings by name,** not number: they differ between models.
 - **A backup is complete or not made,** and never replaces a file.
 - `unsafe` stays in `src/bluetooth.rs`.
+- **Never `eprintln!`:** it panics when nobody reads stderr, halfway through a change. Use `note!`.
 
 ## Working rules
 

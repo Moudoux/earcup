@@ -1,4 +1,4 @@
-use std::io::{self, ErrorKind, IsTerminal, Write};
+use std::io::{self, ErrorKind, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime};
@@ -8,25 +8,28 @@ use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use serde_json::json;
 
+use earcup::apply::{self, Request};
 use earcup::backup::{self, Backup};
 use earcup::bluetooth::{Address, Rfcomm, connected_devices, service_channel};
 use earcup::change::{
     self, AmbientLevel, BandLevel, Changed, ChatOption, Multipoint, NoiseSetting,
 };
+use earcup::failure::{self, Failure, Kind};
 use earcup::functions;
+use earcup::note;
 use earcup::query::Table;
 use earcup::readout::{self, Functions, Readout};
 use earcup::restore::{self, Patience, Plan, Planned, Restored};
 use earcup::session::Session;
 use earcup::settings::{
-    Equalizer, NoiseButton, NoiseMode, PowerOff, Priority, Sensitivity, Settings, Timeout, rows,
-    signed,
+    Equalizer, NoiseButton, NoiseMode, PowerOff, Priority, Sensitivity, Timeout, rows, signed,
 };
+use earcup::status::Status;
 
 /// Read, back up and change the settings of Sony WH-1000XM headphones.
 ///
-/// The headphones must be connected to this computer. Only `earcup set` and `earcup restore` change
-/// anything.
+/// The headphones must be connected to this computer. Only `earcup set`, `earcup apply` and
+/// `earcup restore` change anything.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
@@ -37,7 +40,7 @@ struct Cli {
     #[arg(long, global = true, value_name = "ADDRESS")]
     device: Option<Address>,
 
-    /// Print JSON
+    /// Print JSON, errors too
     #[arg(long, global = true)]
     json: bool,
 
@@ -72,7 +75,17 @@ enum Command {
         /// Don't ask, for scripts
         #[arg(long)]
         yes: bool,
+        /// Only show what would change; exits with 1 if something differs
+        #[arg(long, conflicts_with = "yes")]
+        dry_run: bool,
     },
+    /// Change several settings at once, given as JSON on stdin; exits with 1 if one failed
+    ///
+    /// The JSON is what `earcup status --json` has in `settings`, with only what should change, such
+    /// as {"dsee": true, "noise_control": {"mode": "ambient sound", "ambient_level": 12}}. The
+    /// `options` there say what can be chosen. Everything is checked before the first change, and
+    /// read back after it. Doesn't ask. Makes a backup first if there is none of this model.
+    Apply,
     /// Change a setting, and read it back to check
     ///
     /// Makes a backup first if there is none of this model.
@@ -166,7 +179,8 @@ enum Switch {
 }
 
 fn main() -> ExitCode {
-    let result = run(&Cli::parse()).and_then(|(text, code)| {
+    let cli = Cli::parse();
+    let result = run(&cli).and_then(|(text, code)| {
         match io::stdout().write_all(text.as_bytes()) {
             // `earcup | head` isn't an error.
             Err(e) if e.kind() != ErrorKind::BrokenPipe => Err(e.into()),
@@ -174,29 +188,40 @@ fn main() -> ExitCode {
         }
     });
     result.unwrap_or_else(|error| {
-        eprintln!("earcup: {error:#}");
+        note!("earcup: {error:#}");
+        if cli.json {
+            let error = failure::to_json(failure::kind(&error), &error);
+            // If that fails there is nobody left to tell.
+            let _ = writeln!(io::stdout(), "{:#}", json!({"error": error}));
+        }
         ExitCode::from(2)
     })
 }
 
 fn run(cli: &Cli) -> Result<(String, ExitCode)> {
+    // Before talking to the headset, so that a mistake in it is found first.
+    let request = match cli.command {
+        Some(Command::Apply) => Some(read_request()?),
+        _ => None,
+    };
     let (device, channel) = find(cli.device)?;
     let mut session = Session::new(connect(device, channel)?).with_trace(cli.trace);
     let mut code = ExitCode::SUCCESS;
     let text = match cli.command.as_ref().unwrap_or(&Command::Status) {
         Command::Status => {
-            let readout = readout::read(&mut session)?;
-            if !readout.unanswered.is_empty() {
-                let missing = readout.unanswered.join(", ");
-                eprintln!("earcup: the headset didn't answer about {missing}");
-            }
+            let missing = |keys: &[&str]| {
+                if !keys.is_empty() {
+                    let keys = keys.join(", ");
+                    note!("earcup: the headset didn't answer about {keys}");
+                }
+            };
             if cli.json {
-                pretty(&json!({
-                    "model": readout.model,
-                    "firmware": readout.firmware,
-                    "settings": Settings::decode(&readout.replies),
-                }))?
+                let (status, _) = Status::read(&mut session, device.to_string())?;
+                missing(&status.unanswered);
+                pretty(&serde_json::to_value(status)?)?
             } else {
+                let readout = readout::read(&mut session)?;
+                missing(&readout.unanswered);
                 let title = format!("{} (firmware {})\n\n", readout.model, readout.firmware);
                 title + &table(&rows(&readout.replies))
             }
@@ -255,17 +280,24 @@ fn run(cli: &Cli) -> Result<(String, ExitCode)> {
                 format!("Changed since {}\n\n{}", path.display(), table(&lines))
             }
         }
-        Command::Restore { file, yes } => {
+        Command::Restore { file, yes, dry_run } => {
             let now = readout::read(&mut session)?;
             // Not kept open while someone reads a question.
             drop(session);
+            if *dry_run {
+                return preview_restore(cli.json, file.as_deref(), &now);
+            }
             return run_restore(cli, device, file.as_deref(), &now, *yes);
+        }
+        Command::Apply => {
+            let request = request.context("nothing to apply")?;
+            return run_apply(cli, device, session, &request);
         }
         Command::Set(setting) => {
             let headset = readout::identify(&mut session)?;
             let directory = backup::directory()?;
             if let Some(path) = backup::ensure(&mut session, &directory, &headset.model)? {
-                eprintln!("earcup: saved a backup to {} first", path.display());
+                note!("earcup: saved a backup to {} first", path.display());
             }
             let functions = &headset.functions;
             let mut noise = |setting| change::set_noise_control(&mut session, functions, setting);
@@ -361,7 +393,7 @@ fn run(cli: &Cli) -> Result<(String, ExitCode)> {
                     let (changed, assistant) =
                         change::set_touch_panel(&mut session, functions, on)?;
                     if let Some(notice) = assistant_notice(on, &assistant) {
-                        eprintln!("earcup: {notice}");
+                        note!("earcup: {notice}");
                     }
                     ("touch_panel", "Touch panel", values(changed)?)
                 }
@@ -468,7 +500,7 @@ const PATIENCE: Patience = Patience {
 /// Waits for the headphones to come back after they dropped the connection to switch multipoint,
 /// and reads it over a new one.
 fn multipoint_after_drop(device: Address, on: bool, trace: bool) -> Result<bool> {
-    eprintln!("earcup: the headphones dropped their connections to do this; waiting for them");
+    note!("earcup: the headphones dropped their connections to do this; waiting for them");
     let mut connect = connector(device, trace);
     let read = PATIENCE.retry(|| {
         let (mut session, functions) = connect()?;
@@ -492,9 +524,12 @@ fn connector(device: Address, trace: bool) -> impl FnMut() -> Result<(Session<Rf
             let since = *away.get_or_insert_with(Instant::now);
             if !hinted && since.elapsed() > HINT_AFTER {
                 hinted = true;
-                eprintln!("earcup: they aren't back yet; connect them again as you usually do");
+                note!("earcup: they aren't back yet; connect them again as you usually do");
             }
-            bail!("the headphones aren't connected");
+            bail!(Failure::new(
+                Kind::NotConnected,
+                "the headphones aren't connected"
+            ));
         }
         away = None;
         let (device, channel) = find(Some(device))?;
@@ -516,6 +551,126 @@ fn backup_of(model: &str, file: Option<&Path>) -> Result<(PathBuf, Backup)> {
     Ok((path, backup))
 }
 
+/// The settings to change, from stdin.
+fn read_request() -> Result<Request> {
+    let mut stdin = io::stdin();
+    if stdin.is_terminal() {
+        bail!(Failure::new(
+            Kind::Invalid,
+            "nothing changed: give the settings as JSON on stdin, such as \
+             echo '{\"dsee\": true}' | earcup apply"
+        ));
+    }
+    let mut text = String::new();
+    let read = stdin.read_to_string(&mut text);
+    read.context("nothing changed: can't read stdin")?;
+    Request::parse(&text)
+}
+
+fn run_apply(
+    cli: &Cli,
+    device: Address,
+    mut session: Session<Rfcomm>,
+    request: &Request,
+) -> Result<(String, ExitCode)> {
+    let (status, now) = Status::read(&mut session, device.to_string())?;
+    let plan = request.plan(&now.replies, &status.options)?;
+    if plan.changes.is_empty() {
+        let text = if cli.json {
+            let restored = Restored::default();
+            pretty(&apply::report(
+                &restored,
+                &status.settings,
+                None,
+                Some(&status),
+            )?)?
+        } else {
+            "Nothing to change\n".to_owned()
+        };
+        return Ok((text, ExitCode::SUCCESS));
+    }
+    let backup = backup::ensure(&mut session, &backup::directory()?, &now.model)?;
+    if let Some(path) = &backup {
+        note!("earcup: saved a backup to {} first", path.display());
+    }
+    drop(session);
+
+    let mut connect = connector(device, cli.trace);
+    let restored = restore::restore(&plan, PATIENCE, &mut connect)?;
+    let after = PATIENCE.retry(|| Status::read(&mut connect()?.0, device.to_string()));
+    let after = match after {
+        Ok((after, _)) => Some(after),
+        Err(error) => {
+            note!("earcup: reading the settings again failed; `earcup` shows them: {error:#}");
+            None
+        }
+    };
+    let is_done = restored.failed.is_empty() && restored.left.is_empty() && after.is_some();
+    let code = if is_done {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    };
+    if cli.json {
+        let before = &status.settings;
+        let report = apply::report(&restored, before, backup.as_deref(), after.as_ref())?;
+        return Ok((pretty(&report)?, code));
+    }
+    if let Some(after) = &after {
+        let assistant = Changed {
+            before: status.settings.voice_assistant,
+            after: after.settings.voice_assistant,
+        };
+        let panel = after.settings.touch_panel;
+        if let Some(on) = panel.filter(|on| status.settings.touch_panel != Some(*on))
+            && let Some(notice) = assistant_notice(on, &assistant)
+            && !plan
+                .changes
+                .iter()
+                .any(|c| c.setting() == "voice_assistant")
+        {
+            note!("earcup: {notice}");
+        }
+    }
+    Ok((made_text(&restored), code))
+}
+
+/// What a restore would do. Changes and saves nothing.
+fn preview_restore(json: bool, file: Option<&Path>, now: &Readout) -> Result<(String, ExitCode)> {
+    let (path, backup) = backup_of(&now.model, file)?;
+    let plan = Plan::new(&backup.replies, &now.replies);
+    let is_same = plan.changes.is_empty() && plan.skipped.is_empty();
+    let code = if is_same {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    };
+    let text = if json {
+        pretty(&json!({
+            "file": path,
+            "changes": plan.changes.iter().map(restore_json).collect::<Vec<_>>(),
+            "skipped": skipped_json(&plan),
+            "drops_connections": plan.drops_connections(),
+            "changes_codec": plan.changes_codec(),
+        }))?
+    } else if is_same {
+        format!("Same as {}\n", path.display())
+    } else {
+        plan_text("Would restore", &path, &plan)
+    };
+    Ok((text, code))
+}
+
+fn restore_json(change: &Planned) -> serde_json::Value {
+    json!({"setting": change.label, "before": change.now, "backup": change.wanted})
+}
+
+fn skipped_json(plan: &Plan) -> Vec<serde_json::Value> {
+    let skipped = plan.skipped.iter();
+    let skipped = skipped.map(|s| json!({"setting": s.label, "reason": s.reason}));
+    skipped.collect()
+}
+
 fn run_restore(
     cli: &Cli,
     device: Address,
@@ -526,9 +681,10 @@ fn run_restore(
     let (path, backup) = backup_of(&now.model, file)?;
     let plan = Plan::new(&backup.replies, &now.replies);
     if backup.firmware != now.firmware {
-        eprintln!(
+        note!(
             "earcup: the backup is from firmware {}, and the headphones have {} now",
-            backup.firmware, now.firmware
+            backup.firmware,
+            now.firmware
         );
     }
     if plan.changes.is_empty() {
@@ -536,13 +692,13 @@ fn run_restore(
         return restore_report(cli.json, &path, &plan, &restored, &[]);
     }
     if !cli.json || !yes {
-        eprint!("{}", plan_text(&path, &plan));
+        note!("{}", plan_text("Restoring", &path, &plan).trim_end());
     }
     if !yes && !confirmed()? {
         bail!("nothing changed");
     }
     let (saved, _) = backup::save_new(now, &backup::directory()?.join("before-restore"))?;
-    eprintln!("earcup: saved the settings of now to {}", saved.display());
+    note!("earcup: saved the settings of now to {}", saved.display());
 
     let mut connect = connector(device, cli.trace);
     let restored = restore::restore(&plan, PATIENCE, &mut connect)?;
@@ -561,13 +717,13 @@ fn run_restore(
     restore_report(cli.json, &path, &plan, &restored, &differences)
 }
 
-/// What a restore will do, before the question.
-fn plan_text(path: &Path, plan: &Plan) -> String {
+/// What a restore will do, before the question, or would do.
+fn plan_text(verb: &str, path: &Path, plan: &Plan) -> String {
     let changes = plan.changes.iter();
     let rows: Vec<_> = changes
-        .map(|c| (c.label.to_owned(), format!("{} -> {}", c.now, c.backup)))
+        .map(|c| (c.label.to_owned(), format!("{} -> {}", c.now, c.wanted)))
         .collect();
-    let mut text = format!("Restoring {}\n\n{}", path.display(), table(&rows));
+    let mut text = format!("{verb} {}\n\n{}", path.display(), table(&rows));
     text += &skipped_text(plan);
     text.push('\n');
     if plan.changes_codec() {
@@ -625,35 +781,25 @@ fn restore_report(
         ExitCode::from(1)
     };
     if json {
-        let change = |c: &Planned| json!({"setting": c.label, "before": c.now, "backup": c.backup});
         let failed = restored.failed.iter().map(|(c, error)| {
-            json!({"setting": c.label, "before": c.now, "backup": c.backup, "error": format!("{error:#}")})
+            let mut failed = restore_json(c);
+            failed["error"] = failure::to_json(failure::kind_of_change(error), error);
+            failed
         });
         let differences = differences.iter().map(
             |(setting, then, now)| json!({"setting": setting.trim(), "backup": then, "now": now}),
         );
-        let skipped = plan.skipped.iter();
-        let skipped = skipped.map(|s| json!({"setting": s.label, "reason": s.reason}));
         let text = pretty(&json!({
             "file": path,
-            "restored": restored.done.iter().map(change).collect::<Vec<_>>(),
+            "restored": restored.done.iter().map(restore_json).collect::<Vec<_>>(),
             "failed": failed.collect::<Vec<_>>(),
-            "not_tried": restored.left.iter().map(change).collect::<Vec<_>>(),
-            "skipped": skipped.collect::<Vec<_>>(),
+            "not_tried": restored.left.iter().map(restore_json).collect::<Vec<_>>(),
+            "skipped": skipped_json(plan),
             "differences": differences.collect::<Vec<_>>(),
         }))?;
         return Ok((text, code));
     }
-    let mut text = String::new();
-    for c in &restored.done {
-        text += &change_line(c.label, &c.now, &c.backup);
-    }
-    for (c, error) in &restored.failed {
-        text += &format!("{} failed: {error:#}\n", c.label);
-    }
-    for c in &restored.left {
-        text += &format!("{} wasn't tried: the connection was lost\n", c.label);
-    }
+    let mut text = made_text(restored);
     text += &skipped_text(plan);
     if !text.is_empty() {
         text.push('\n');
@@ -684,14 +830,33 @@ fn restore_report(
     Ok((text, code))
 }
 
+/// A line for each change: made, failed or not tried.
+fn made_text(restored: &Restored) -> String {
+    let mut text = String::new();
+    for c in &restored.done {
+        text += &change_line(c.label, &c.now, &c.wanted);
+    }
+    for (c, error) in &restored.failed {
+        text += &format!("{} failed: {error:#}\n", c.label);
+    }
+    for c in &restored.left {
+        text += &format!("{} wasn't tried: the connection was lost\n", c.label);
+    }
+    text
+}
+
 /// The headset and the channel of its settings service.
 fn find(device: Option<Address>) -> Result<(Address, u8)> {
     Ok(match device {
         Some(device) => {
-            let channel = service_channel(device)
-                .with_context(|| format!("can't reach {device}; is it connected?"))?;
+            let channel = service_channel(device).with_context(|| {
+                let message = format!("can't reach {device}; is it connected?");
+                Failure::new(Kind::NotConnected, message)
+            })?;
             let channel = channel.with_context(|| {
-                format!("{device} doesn't offer Sony's settings service (WH-1000XM5 or later)")
+                let message =
+                    format!("{device} doesn't offer Sony's settings service (WH-1000XM5 or later)");
+                Failure::new(Kind::Unsupported, message)
             })?;
             (device, channel)
         }
@@ -701,16 +866,14 @@ fn find(device: Option<Address>) -> Result<(Address, u8)> {
             let headsets: Vec<_> = devices.iter().filter_map(offers).collect();
             match headsets[..] {
                 [headset] => headset,
-                [] => bail!(
+                [] => bail!(Failure::new(
+                    Kind::NotConnected,
                     "no Sony headphones with a known settings service are connected \
                      (WH-1000XM5 or later)"
-                ),
+                )),
                 _ => {
-                    let list: Vec<_> = headsets.iter().map(|(d, _)| d.to_string()).collect();
-                    bail!(
-                        "several are connected; pick one with --device: {}",
-                        list.join(", ")
-                    )
+                    let list = headsets.iter().map(|(d, _)| d.to_string()).collect();
+                    bail!(Failure::several_connected(list))
                 }
             }
         }
@@ -718,7 +881,10 @@ fn find(device: Option<Address>) -> Result<(Address, u8)> {
 }
 
 fn connect(device: Address, channel: u8) -> Result<Rfcomm> {
-    Rfcomm::connect(device, channel).context("can't connect to the headset's settings service")
+    Rfcomm::connect(device, channel).context(Failure::new(
+        Kind::ConnectionLost,
+        "can't connect to the headset's settings service",
+    ))
 }
 
 fn pretty(value: &serde_json::Value) -> Result<String> {

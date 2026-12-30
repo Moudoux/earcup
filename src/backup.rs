@@ -10,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::failure::{Failure, Kind};
 use crate::query::ITEMS;
 use crate::readout::{Functions, Readout, Replies, read};
 use crate::session::{Link, Session};
@@ -133,8 +134,10 @@ pub fn ensure<L: Link>(
 
 /// The newest backup of this model in `directory`.
 pub fn latest(directory: &Path, model: &str) -> Result<(PathBuf, Backup)> {
-    newest(directory, model)?
-        .with_context(|| format!("no backup of a {model} yet; make one with `earcup backup`"))
+    newest(directory, model)?.with_context(|| {
+        let message = format!("no backup of a {model} yet; make one with `earcup backup`");
+        Failure::new(Kind::NoBackup, message)
+    })
 }
 
 fn newest(directory: &Path, model: &str) -> Result<Option<(PathBuf, Backup)>> {

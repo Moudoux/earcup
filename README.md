@@ -68,7 +68,8 @@ Pair and connect the headphones as usual, then:
 | `earcup` or `earcup status` | Shows the settings, the battery level and the codec |
 | `earcup backup [FILE]` | Saves the settings to a new file |
 | `earcup diff [FILE]` | Compares the settings with a backup, by default the newest |
-| `earcup restore [FILE]` | Puts the settings back as they are in a backup, by default the newest. Shows what differs and asks first; `--yes` doesn't ask |
+| `earcup restore [FILE]` | Puts the settings back as they are in a backup, by default the newest. Shows what differs and asks first; `--yes` doesn't ask, and `--dry-run` only shows it |
+| `earcup apply` | Changes several settings at once, given as JSON: see [Scripts](#scripts) |
 | `earcup set noise-control MODE` | Switches to `cancelling`, `ambient` or `off` |
 | `earcup set ambient-level LEVEL` | Changes the ambient sound level, 1 to 20. Only in ambient sound mode |
 | `earcup set noise-button MODE MODE [MODE]` | Picks the modes the headphones' button goes through, such as `cancelling ambient` |
@@ -90,12 +91,29 @@ Pair and connect the headphones as usual, then:
 
 | Option | What it does |
 |---|---|
-| `--json` | Prints JSON, for scripts and widgets |
+| `--json` | Prints JSON, errors too, for [scripts](#scripts) and widgets |
 | `--device ADDRESS` | Picks one, when several headphones are connected |
 | `--trace` | Prints every message to and from the headphones on stderr |
 
 It needs no root, no daemon and no configuration. `earcup diff` exits with 0 if nothing changed and 1 if something did;
 `earcup restore` with 0 if all is as in the backup afterwards and 1 if something still differs. Errors exit with 2.
+
+### Scripts
+
+`earcup status --json` prints the `settings`, and in `options` what each can be set to. A setting that isn't in `options`
+can't be changed. `earcup apply` takes the same names and values on stdin, with only what should change:
+
+```sh
+echo '{"dsee": true, "noise_control": {"mode": "ambient sound", "ambient_level": 12}}' | earcup apply --json
+```
+
+It checks everything before the first change, makes the changes in an order that works, and reads each one back. It
+doesn't ask, also not for multipoint, which drops all Bluetooth connections. With `--json` it prints what was `applied`,
+what `failed` and why, what was `not_tried` because the connection was lost, and the `status` afterwards. It exits with 0
+if all was done, 1 if something wasn't, and 2 if nothing was changed.
+
+With `--json`, an error is printed as `{"error": {"kind": "not_connected", "message": "..."}}`. The kinds are in
+[docs/PLAN.md](docs/PLAN.md#7-kde).
 
 ## Headphones
 

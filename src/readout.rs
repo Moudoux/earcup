@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::failure::{Failure, Kind};
 use crate::query::{self, ITEMS, Query, Table};
 use crate::session::{Link, Session};
 
@@ -69,12 +70,16 @@ pub fn identify<L: Link>(session: &mut Session<L>) -> Result<Readout> {
     // Version 1 headsets (WH-1000XM4 and older) reply with 4 bytes and have other commands.
     // Then: whether it has table 1 and table 2 (0 is yes).
     let [_, _, _, _, _, _, one, two] = protocol[..] else {
-        bail!(
+        bail!(Failure::new(
+            Kind::Unsupported,
             "this headset speaks the older protocol of the WH-1000XM4 and before, which earcup doesn't"
-        );
+        ));
     };
     if one != 0 {
-        bail!("this headset doesn't offer the settings earcup reads");
+        bail!(Failure::new(
+            Kind::Unsupported,
+            "this headset doesn't offer the settings earcup reads"
+        ));
     }
     let model = text(&must(session, &query::MODEL, "its model")?)?;
     let firmware = text(&must(session, &query::FIRMWARE, "its firmware version")?)?;

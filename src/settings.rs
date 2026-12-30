@@ -4,7 +4,7 @@
 use std::fmt::{self, Display};
 
 use clap::ValueEnum;
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 
 use crate::query::ITEMS;
 use crate::readout::{Replies, to_hex};
@@ -50,7 +50,7 @@ pub struct Battery {
     pub charging: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NoiseMode {
     #[serde(rename = "off")]
     Off,
@@ -71,7 +71,7 @@ impl Display for NoiseMode {
 }
 
 /// The modes the headset's button goes through: any two, or all three.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NoiseButton {
     #[serde(rename = "noise cancelling, ambient sound, off")]
     CancellingAmbientOff,
@@ -84,6 +84,13 @@ pub enum NoiseButton {
 }
 
 impl NoiseButton {
+    pub const ALL: [Self; 4] = [
+        Self::CancellingAmbientOff,
+        Self::CancellingAmbient,
+        Self::CancellingOff,
+        Self::AmbientOff,
+    ];
+
     pub const fn modes(self) -> &'static [NoiseMode] {
         use NoiseMode::{Ambient, Cancelling, Off};
         match self {
@@ -96,13 +103,7 @@ impl NoiseButton {
 
     /// The other way around, in any order. `None` for a mode given twice or on its own.
     pub fn from_modes(modes: &[NoiseMode]) -> Option<Self> {
-        let all = [
-            Self::CancellingAmbientOff,
-            Self::CancellingAmbient,
-            Self::CancellingOff,
-            Self::AmbientOff,
-        ];
-        all.into_iter().find(|button| {
+        Self::ALL.into_iter().find(|button| {
             let own = button.modes();
             own.len() == modes.len() && own.iter().all(|mode| modes.contains(mode))
         })
@@ -148,7 +149,8 @@ pub struct Equalizer {
     pub bands: Vec<Band>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Band {
     pub hz: u16,
     pub level: i16,
@@ -164,7 +166,7 @@ pub struct SpeakToChat {
 }
 
 /// How easily Speak-to-Chat takes a sound for your voice. The numbers are the headset's.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
 #[repr(u8)]
 pub enum Sensitivity {
@@ -184,7 +186,7 @@ impl Display for Sensitivity {
 }
 
 /// How long after you stop talking the music comes back. The numbers are the headset's.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
 #[repr(u8)]
 pub enum Timeout {
@@ -591,9 +593,12 @@ pub(crate) fn auto_power_off(byte: u8) -> Option<&'static str> {
     })
 }
 
+/// The only voice assistant that earcup sets.
+pub(crate) const PHONE_ASSISTANT: &str = "the phone's own";
+
 pub(crate) fn voice_assistant(byte: u8) -> Option<&'static str> {
     Some(match byte {
-        0x30 => "the phone's own",
+        0x30 => PHONE_ASSISTANT,
         0x31 => "Google Assistant",
         0x32 => "Amazon Alexa",
         0x33 => "Tencent Xiaowei",
@@ -616,7 +621,7 @@ pub(crate) fn general_name(info: &[u8]) -> Option<&[u8]> {
 
 /// Finds a "general setting" by the name the headset gives it: which number means what
 /// differs between models. Returns its key and, if it is a switch, whether it is on.
-fn general(replies: &Replies, name: &str) -> Option<(String, Option<bool>)> {
+pub(crate) fn general(replies: &Replies, name: &str) -> Option<(String, Option<bool>)> {
     (1..=4).find_map(|n| {
         let key = format!("general_{n}");
         let info = &replies.get(&format!("{key}_name"))?.0;

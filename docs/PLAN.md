@@ -6,7 +6,7 @@ someone's code), **measured** (seen on a WH-1000XM5, firmware 2.3.1, 2026-12-30)
 ## 1. Rules
 
 1. **No setting changes without being asked for.** Reading can't change any: `Query` has a private constructor that only
-   takes GET commands, checked at compile time. Only `earcup set` and `earcup restore` send a `Change`.
+   takes GET commands, checked at compile time. Only `earcup set`, `earcup apply` and `earcup restore` send a `Change`.
 2. **Never send the dangerous ones.** Factory reset is `f8 09 01`, the same command byte (`f8`) as Speak-to-Chat and
    pause when removed. So `Change` is built per setting from a closed list of table, command and subject (section 4),
    also checked at compile time, and the fake headset in the tests refuses everything else. There is never a "send these
@@ -31,7 +31,10 @@ serde_json. One static binary (1.8 MB).
 | `src/readout.rs` | Reads everything; keeps the raw replies |
 | `src/settings.rs` | What the replies mean, as a struct (JSON) and as lines |
 | `src/backup.rs` | Backup files, comparing |
-| `src/restore.rs` | What to restore, in which order, and what can't be |
+| `src/restore.rs` | What to restore and what can't be; the order of several changes, and making them |
+| `src/apply.rs` | Several changes asked for as JSON: checking them, and the report |
+| `src/status.rs` | What `status --json` prints, with what can be chosen |
+| `src/failure.rs` | The kinds of error, for `--json` |
 | `src/functions.rs` | Names of the function numbers |
 
 ## 3. Protocol
@@ -290,13 +293,14 @@ backup. It has no messages of its own, only those above.
    voice, noise button, equaliser, DSEE, Speak-to-Chat, pause when removed, touch panel, the phone's own voice
    assistant, voice guidance, connection priority, auto power off and multipoint.
 3. **Restore** from a backup, as in section 4. Done on the XM5.
-4. **KDE.** Not designed. Likely a Plasma widget that runs `earcup --json`. A daemon only if it has to follow changes
-   live (the headset does send notifications while connected).
+4. **KDE:** a page in System Settings, as in section 7. What earcup needed first is done, and
+   the page only reads so far.
 
 ## 6. Open questions
 
 - Firmware 2.5.1 is out; everything measured here is from 2.3.1. After an update: compare with the backup, record the
-  replies again, and try each change again.
+  replies again, and try each change again. It can't be undone. Its notes have a security update without details; whether
+  that fixes WhisperPair (CVE-2025-36911), which the XM5 is on the researchers' list for, isn't known.
 - Whether the ambient level can be changed while noise control is off (unknown; refused for now).
 - Multipoint on other models. From source: a WF-LC900 asks `07` for off, as the XM5 does (mos9527, pull request 64). On a
   LinkBuds S no write stuck, not even with alerts on (mos9527, issue 74), though its reply to `d0 d2` has the same summary
@@ -309,3 +313,130 @@ backup. It has no messages of its own, only those above.
   tried).
 - Quick access (`f7 0d 02 A B`) is double and triple tap, but the values aren't known.
 - XM6: `e7` (connection mode with LE Audio), listening modes, head gestures and the call settings aren't read yet.
+
+## 7. KDE
+
+A page of its own in System Settings (a KCM) where every setting that earcup can change can be changed, with KDE's Apply
+and Reset buttons (decided 2026-12-30). It's in `kde/`, and only reads so far.
+
+**What KDE offers** (source: Plasma 6.8.4 and KCMUtils 6.33 as installed on 2026-12-30).
+
+- A page is a C++ plugin with a QML interface: a class derived from `KQuickConfigModule`, built with
+  `kcmutils_add_qml_kcm`, which takes the QML from a folder `ui` and installs to `plasma/kcms/systemsettings`.
+- `KAbstractConfigModule` has `load()`, `save()` and `defaults()` to override, `setNeedsSave` for the Apply button, and
+  `setButtons` with `Help`, `Default` and `Apply`.
+- KDE's Bluetooth page can't be extended: BlueDevil's `src/kcm` loads no plugins and has no place for them. The page can be
+  in the same category (`X-KDE-System-Settings-Parent-Category: hardware`). BlueDevil is GPL: read it, don't copy it.
+- `kcmshell6 NAME` opens one page by itself. NAME can also be the path of the built plugin, which needs no installing:
+  it tries its argument as a file first (source: `src/kcmshell/main.cpp`). `--smoke-test` closes it again, with exit code 1
+  if it couldn't be loaded.
+- **Apply** calls `save()` and then `setNeedsSave(false)` at once, whatever `save()` is still doing (source:
+  `src/kcmoduleqml.cpp`). **Reset** calls `load()`, and so does opening the page. **OK**, in `kcmshell6`, saves and closes in
+  the same moment (source: `src/kcmultidialog.cpp`).
+- The module belongs to the window, and is destroyed with it, not when another page is chosen.
+
+**Shape.** The page knows nothing about the protocol. It runs the `earcup` program and reads its JSON, so the closed lists,
+reading back and the questions stay in one place.
+
+- **C++:** as little as possible. It runs `earcup`, holds what was read and what the user changed, and says whether there is
+  something to apply.
+- **QML:** Kirigami forms. What the headset doesn't have isn't shown.
+- **No daemon.** It reads when it opens, after applying, and with a refresh button.
+- **Never wait in the interface.** Reading takes about a second, applying up to a minute if the headset has to come back. So
+  `earcup` runs in the background, and the page is disabled and shows that it's busy. Closing the window halfway must not
+  stop `earcup` halfway:
+  - `QProcess` kills its child in its destructor, unless its state is `NotRunning`, which a class derived from it can set
+    itself (source: Qt 6.12.1, `qprocess.cpp`). Tried with a shell script: it got its input and finished after its parent
+    was gone. The input has to be written before `save()` returns, because of OK. While reading, killing it is fine.
+  - KDE starts programs as systemd services with `ExitType=cgroup`, so that one that is closed doesn't take its children
+    along (source: KIO 6.33, `systemdprocessrunner.cpp`).
+  - `earcup` itself aborted when it had something to say on stderr and nobody read it any more, because `eprintln!` panics
+    then (measured). It uses `note!` now, and there is a test for it. The page sends stderr to `/dev/null`.
+
+**What earcup needed first** (agreed and built 2026-12-30). Names and values are those of `settings` in `status --json`,
+everywhere: what is read can be sent back as it is.
+
+1. **What can be chosen:** `status --json` also has `device` (the address, to pass back with `--device`), `unanswered`, and
+   `options`, in the shape of `settings`, with a list of values or a range (`min`, `max`) for each. What isn't in `options`
+   can't be changed: another message (the XM6's noise control), or a value earcup doesn't know. It goes by the same strict
+   reading as the changes. `equalizer.presets_with_levels` are those whose levels can be set. One more question is asked for
+   it, `20 05` (measured: 0.74 s instead of 0.71 s). `kde/tests/status.json` is an example, and a test keeps it true.
+2. **Several changes at once:** `earcup apply`, with only what should change as JSON on stdin. The steps, their order, going
+   on after a failure and waiting for the headset are those of `src/restore.rs`, and it adds no messages. Measured on the
+   XM5: DSEE off, ambient sound and level 12 took 2.0 s with the readings before and after, in three messages.
+   - Everything is checked before anything is sent: unknown names and values, `null`, a level of a band that isn't there or
+     of a fixed preset, and the voice assistant while the touch panel is off or goes off. The value it has now can always
+     be asked for, and is no change.
+   - The ambient level and focus on voice are refused unless the mode is, or becomes, ambient sound.
+   - It doesn't ask: running it is the agreement, as with `set`, for the questions `0a`, `0c` and `07` only. It makes a
+     backup first if there is none.
+   - It prints `backup` (the file, if it made one), `applied`, `failed`, `not_tried`, and `status`, all of
+     `status --json` read again at the end, or `null` if that failed. Speak-to-Chat can be in there twice, because its
+     switch and its options are two messages.
+   - Exit code 0: all is done. 1: something failed or wasn't tried, or the last reading failed. 2: nothing was changed.
+3. **What a restore would change:** `earcup restore [FILE] --dry-run`, with `drops_connections` and `changes_codec` in the
+   JSON. Exits with 1 if something differs, as `diff` does.
+4. **Errors as JSON:** with `--json`, every error is also printed on stdout as `error`, with a `kind` and a `message`. Mistakes
+   on the command line itself are text only.
+
+| Kind | Where | What |
+|---|---|---|
+| `not_connected` | the command | No headphones that earcup can talk to |
+| `several_connected` | the command | `devices` has the addresses |
+| `unsupported` | the command | The older protocol, or no settings service |
+| `connection_lost` | the command | Connecting failed, or they stopped answering |
+| `invalid` | the command | A mistake in what `apply` was given; nothing was sent |
+| `no_backup` | the command | None of this model |
+| `other` | the command | Anything else |
+| `not_sent` | one change | It failed before the message was sent |
+| `not_kept` | one change | It was read back as something else |
+| `question` | one change | The headset asked something that earcup doesn't say yes to |
+| `unsure` | one change | It may or may not have been made |
+
+`set` changes one thing, so with it the last three can be the kind of the whole command. A setting that takes several
+messages (noise control, the equaliser) can be `not_sent` after its first message was; `status` has what it is now.
+
+**The page.**
+
+| Part | What |
+|---|---|
+| Top | Model, firmware, battery, codec, refresh |
+| Noise control | Mode; level and focus on voice, which only count in ambient sound mode; what the button does |
+| Equaliser | Preset; sliders, which only work for Manual and Custom |
+| Sound | DSEE, connection priority |
+| Speak-to-Chat | On or off, sensitivity, timeout |
+| Controls | Touch panel, voice assistant (the phone's own only), voice guidance |
+| Other | Pause when removed, auto power off, multipoint |
+| Backup | Make one; restore one, with the list of differences first |
+
+- **Apply** writes only what the user changed, not all that is shown. **Reset** goes back to what was read. No Defaults
+  button: Sony's defaults aren't known, and a factory reset is out.
+- **Warnings before applying:** multipoint drops all Bluetooth connections, the connection priority changes the codec and
+  interrupts the sound, and the touch panel sets the voice assistant to none. Pressing Apply after that is the agreement
+  that typing the command is in the terminal, for the questions `0a`, `0c` and `07` only.
+- **The level and focus on voice** are disabled unless ambient sound is picked on the page, like in Sony's app (decided
+  2026-12-30). Going through ambient sound, as a restore does, would be heard, for a value that has no effect yet.
+- **The sliders of Manual and Custom** work only once that preset is active, so after Apply, because the headset only tells
+  the levels of the active one.
+- **States to show:** no headphones, several (`--device`), busy, a change that failed, and `earcup` not installed.
+
+**Applying, the next step** (designed, not built). `kde/earcup.cpp` runs the program, `kde/module.cpp` is the module,
+`kde/ui/main.qml` the page, whose form is switched off as a whole until then.
+
+- `save()` writes only what was changed as JSON to `earcup apply --json --device ADDRESS`, with the address of the reading
+  that is shown. The input is written and closed before `save()` returns, and the process is left running if the page goes.
+- KDE sets `needsSave` to false right after `save()`. What failed or wasn't tried stays changed on the page, so set it
+  again when the answer is there.
+- `load()` reads the first time, and after that only drops what was changed, because Reset goes back to what was read.
+  Refresh reads again. So `load()` in `kde/module.cpp`, which always reads now, has to change.
+- The answer's `status` replaces what is shown. If it is `null`, read again.
+- The mock-up had the rules for what depends on what: picking another mode drops a changed level and focus on voice,
+  another preset drops changed levels, and switching the touch panel off drops a changed voice assistant.
+
+**Packaging.** A second Arch package that depends on `earcup`, so that the command stays one static binary without Qt.
+system-config's `github` template installs a package from a commit and a folder of the repo, so a folder of its own is
+simplest. CI runs on Ubuntu 24.04, which has no Plasma 6, so the page is built and tested in an Arch container (tried in
+Docker, not on GitHub yet). earcup isn't in system-config yet either.
+
+**Steps:** the changes to earcup, with the fake headset (done); a mock-up (done, approved 2026-12-30); a page that only reads (done); applying; backup and restore; packaging.
+Later, perhaps, a switch for noise control in the system tray, with the same commands.

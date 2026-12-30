@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use earcup::apply::{Request, report};
 use earcup::backup::{Backup, differences, ensure, latest};
 use earcup::change::{
     Changed, ChatOption, ChatOptions, Multipoint, NoiseSetting, multipoint, set_auto_power_off,
@@ -17,6 +18,7 @@ use earcup::change::{
     set_noise_button, set_noise_control, set_pause_when_removed, set_phone_assistant, set_preset,
     set_speak_to_chat, set_touch_panel, set_voice_guidance,
 };
+use earcup::failure::{Kind, kind, kind_of_change};
 use earcup::frame::{ACK, Decoder, Frame};
 use earcup::readout::{Bytes, Functions, Readout, Replies, identify, read};
 use earcup::restore::{Patience, Plan, Restored, restore};
@@ -25,6 +27,8 @@ use earcup::settings::{
     Equalizer, NoiseButton, NoiseControl, NoiseMode, PowerOff, Preset, Priority, Sensitivity,
     Settings, Timeout, rows,
 };
+use earcup::status::Status;
+use serde_json::{Value, json};
 
 const XM5: &str = include_str!("data/wh-1000xm5-2.3.1.txt");
 
@@ -1847,6 +1851,12 @@ fn all_different() -> FakeHeadset {
 fn restored(backup: &Replies, mut headset: FakeHeadset) -> (Plan, Restored, FakeHeadset) {
     let now = read_from(&mut headset).unwrap();
     let plan = Plan::new(backup, &now.replies);
+    let (restored, headset) = carried_out(&plan, headset);
+    (plan, restored, headset)
+}
+
+/// Makes the changes of a plan. Returns what came of it, and the headset.
+fn carried_out(plan: &Plan, headset: FakeHeadset) -> (Restored, FakeHeadset) {
     let shared = Shared(Rc::new(RefCell::new(headset)));
     let short = Duration::from_millis(20);
     let connect = || {
@@ -1863,10 +1873,10 @@ fn restored(backup: &Replies, mut headset: FakeHeadset) -> (Plan, Restored, Fake
         limit: Duration::from_millis(50),
         pause: Duration::from_millis(5),
     };
-    let restored = restore(&plan, patience, connect).unwrap();
+    let restored = restore(plan, patience, connect).unwrap();
     let mut headset = shared.0.take();
     headset.reconnect();
-    (plan, restored, headset)
+    (restored, headset)
 }
 
 fn labels(plan: &Plan) -> Vec<&str> {
@@ -2091,4 +2101,450 @@ fn a_lost_connection_stops_the_restore() {
         assert!(error.contains("may or may not have changed"), "{error}");
         assert!(headset.changed.last().unwrap().starts_with(&last));
     }
+}
+
+fn status_of(headset: &mut FakeHeadset) -> (Status, Readout) {
+    headset.reconnect();
+    let short = Duration::from_millis(20);
+    let mut session = Session::new(headset).with_waits(short, short);
+    Status::read(&mut session, "AA:BB:CC:DD:EE:FF".to_owned()).unwrap()
+}
+
+fn options_of(headset: &mut FakeHeadset) -> Value {
+    serde_json::to_value(status_of(headset).0.options).unwrap()
+}
+
+#[test]
+fn the_status_says_what_can_be_chosen() {
+    let (status, readout) = status_of(&mut FakeHeadset::new(XM5));
+    assert!(
+        !readout.replies.contains_key("auto_power_off_options"),
+        "it isn't a setting"
+    );
+    let status = serde_json::to_value(status).unwrap();
+    assert_eq!(status["device"], "AA:BB:CC:DD:EE:FF");
+    assert_eq!(status["model"], "WH-1000XM5");
+    assert_eq!(status["unanswered"], json!([]));
+    let range = json!({"min": -10, "max": 10});
+    let band = |hz: u16| json!({"hz": hz, "min": -10, "max": 10});
+    let expected = json!({
+        "noise_control": {
+            "mode": ["noise cancelling", "ambient sound", "off"],
+            "ambient_level": {"min": 1, "max": 20},
+            "focus_on_voice": [true, false],
+        },
+        "noise_button": [
+            "noise cancelling, ambient sound, off",
+            "noise cancelling, ambient sound",
+            "noise cancelling, off",
+            "ambient sound, off",
+        ],
+        "equalizer": {
+            "preset": [
+                "Off", "Bright", "Excited", "Mellow", "Relaxed", "Vocal", "Treble Boost",
+                "Bass Boost", "Speech", "Manual", "Custom 1", "Custom 2",
+            ],
+            "presets_with_levels": ["Manual", "Custom 1", "Custom 2"],
+            "clear_bass": range,
+            "bands": [band(400), band(1000), band(2500), band(6300), band(16000)],
+        },
+        "dsee": [true, false],
+        "connection_priority": ["sound quality", "stable connection"],
+        "speak_to_chat": {
+            "on": [true, false],
+            "sensitivity": ["auto", "high", "low"],
+            "timeout": ["short", "standard", "long", "never"],
+        },
+        "touch_panel": [true, false],
+        "multipoint": [true, false],
+        "pause_when_removed": [true, false],
+        "auto_power_off": ["when taken off", "never"],
+        "voice_assistant": ["the phone's own"],
+        "voice_guidance": [true, false],
+    });
+    assert_eq!(status["options"], expected);
+    // Every setting that can be changed is shown, under the same name.
+    for name in expected.as_object().unwrap().keys() {
+        assert!(status["settings"].get(name).is_some(), "{name}");
+    }
+}
+
+/// What earcup can't change isn't offered: values it doesn't know, and other messages.
+#[test]
+fn what_cant_be_changed_is_not_offered() {
+    for (query, reply, name) in [
+        ("66 17", "67 17 01 01 02 00 14", "noise_control"),
+        ("66 30", "67 30 09", "noise_button"),
+        ("56 00", "57 00 a0 06 14 14", "equalizer"),
+        ("e6 01", "e7 01 07", "dsee"),
+        ("e6 00", "e7 00 07", "connection_priority"),
+        ("f6 0c", "f7 0c 07 01", "speak_to_chat"),
+        ("d6 d1", "d7 d1 01 00", "touch_panel"),
+        ("d6 d2", "d7 d2 00 07", "multipoint"),
+        ("f6 01", "f7 01 07", "pause_when_removed"),
+        ("26 05", "27 05 10 03", "auto_power_off"),
+        ("f6 04", "f7 04 77", "voice_assistant"),
+        ("46 01", "47 01 07 01", "voice_guidance"),
+    ] {
+        let mut odd = FakeHeadset::new(XM5).with(&unhex(query), Some(&unhex(reply)));
+        let options = options_of(&mut odd);
+        assert_eq!(options.as_object().unwrap().len(), 11, "{reply}");
+        assert!(options.get(name).is_none(), "{reply}");
+    }
+
+    let mut odd = FakeHeadset::new(XM5).with(&[0xfa, 0x0c], Some(&unhex("fb 0c 07 01")));
+    assert_eq!(
+        options_of(&mut odd)["speak_to_chat"],
+        json!({"on": [true, false]})
+    );
+
+    // Only what the headset lists, and nothing if it doesn't say.
+    let mut fewer = with_power_options("21 05 02 10 04");
+    assert_eq!(
+        options_of(&mut fewer)["auto_power_off"],
+        json!(["when taken off"])
+    );
+    let mut silent = FakeHeadset::new(XM5).with(&[0x20, 0x05], None);
+    let (status, _) = status_of(&mut silent);
+    assert_eq!(status.unanswered, ["auto_power_off_options"]);
+    assert_eq!(status.options.auto_power_off, [""; 0]);
+
+    // The WH-1000XM6's noise control.
+    let recording = XM5.replace(" 6b 06 ", " 6d 06 ");
+    let options = options_of(&mut FakeHeadset::new(&recording));
+    assert!(options.get("noise_control").is_none());
+}
+
+/// The plan for a request, from what the headset has now.
+fn plan_for(request: &Value, headset: &mut FakeHeadset) -> anyhow::Result<Plan> {
+    let (status, now) = status_of(headset);
+    Request::parse(&request.to_string())?.plan(&now.replies, &status.options)
+}
+
+/// Applies a request. Returns the report without the status, and the headset.
+fn applied(request: &Value, mut headset: FakeHeadset) -> (Value, FakeHeadset) {
+    let (before, _) = status_of(&mut headset);
+    let plan = plan_for(request, &mut headset).unwrap();
+    let (done, headset) = carried_out(&plan, headset);
+    let report = report(&done, &before.settings, None, None).unwrap();
+    (report, headset)
+}
+
+fn as_measured() -> FakeHeadset {
+    let mut headset = FakeHeadset::new(XM5);
+    headset.changes = Some(OnChange::AsMeasured);
+    headset
+}
+
+#[test]
+fn applies_several_changes_in_the_right_order() {
+    // Written in another order than they are made in.
+    let request = json!({
+        "multipoint": false,
+        "connection_priority": "stable connection",
+        "touch_panel": false,
+        "noise_control": {"mode": "ambient sound", "ambient_level": 12, "focus_on_voice": true},
+        "equalizer": {"clear_bass": -2, "bands": [{"hz": 400, "level": 3}]},
+        "voice_guidance": false,
+        "auto_power_off": "never",
+        "pause_when_removed": false,
+        "speak_to_chat": {"timeout": "long", "on": true},
+        "dsee": false,
+        "noise_button": "ambient sound, off",
+    });
+    let (report, mut headset) = applied(&request, as_measured());
+    let sent = [
+        "68 30 04",
+        "e8 01 00",
+        "f8 0c 00 01",
+        "fc 0c 00 02",
+        "f8 01 01",
+        "28 05 11 00",
+        "48 01 01",
+        "58 00 a0 06 08 0d 11 0a 0d 10",
+        "68 17 01 01 01 00 14",
+        "68 17 01 01 01 00 0c",
+        "68 17 01 01 01 01 0c",
+        "94 00 00",
+        "d8 d1 00 01",
+        "98 00 0a 01",
+        "e8 00 01",
+        "94 00 00",
+        "d8 d2 00 01",
+        "98 00 07 01",
+    ];
+    assert_eq!(headset.changed, sent.map(unhex));
+    let expected = json!([
+        {
+            "setting": "noise_button",
+            "before": "noise cancelling, ambient sound",
+            "after": "ambient sound, off",
+        },
+        {"setting": "dsee", "before": true, "after": false},
+        {"setting": "speak_to_chat", "before": {"on": false}, "after": {"on": true}},
+        {
+            "setting": "speak_to_chat",
+            "before": {"timeout": "standard"},
+            "after": {"timeout": "long"},
+        },
+        {"setting": "pause_when_removed", "before": true, "after": false},
+        {"setting": "auto_power_off", "before": "when taken off", "after": "never"},
+        {"setting": "voice_guidance", "before": true, "after": false},
+        {
+            "setting": "equalizer",
+            "before": {
+                "preset": "Manual", "clear_bass": 10, "bands": [{"hz": 400, "level": 10}],
+            },
+            "after": {
+                "preset": "Manual", "clear_bass": -2, "bands": [{"hz": 400, "level": 3}],
+            },
+        },
+        {
+            "setting": "noise_control",
+            "before": {
+                "mode": "noise cancelling", "ambient_level": 20, "focus_on_voice": false,
+            },
+            "after": {"mode": "ambient sound", "ambient_level": 12, "focus_on_voice": true},
+        },
+        {"setting": "touch_panel", "before": true, "after": false},
+        {
+            "setting": "connection_priority",
+            "before": "sound quality",
+            "after": "stable connection",
+        },
+        {"setting": "multipoint", "before": true, "after": false},
+    ]);
+    assert_eq!(report["applied"], expected);
+    for none in ["failed", "not_tried"] {
+        assert_eq!(report[none], json!([]));
+    }
+    for none in ["backup", "status"] {
+        assert_eq!(report[none], Value::Null);
+    }
+
+    // Asking for the same again changes nothing.
+    assert_eq!(plan_for(&request, &mut headset).unwrap(), Plan::default());
+}
+
+#[test]
+fn a_preset_and_its_levels_are_applied_together() {
+    let request = json!({"equalizer": {"preset": "Bright"}});
+    let (report, headset) = applied(&request, as_measured());
+    assert_eq!(headset.changed, [unhex("58 00 10 00")]);
+    let expected = json!([{
+        "setting": "equalizer", "before": {"preset": "Manual"}, "after": {"preset": "Bright"},
+    }]);
+    assert_eq!(report["applied"], expected);
+
+    // The other levels stay as Manual had them, not as Bright has them.
+    let mut headset = headset;
+    headset.changed.clear();
+    let request = json!({
+        "equalizer": {"preset": "Manual", "bands": [{"hz": 1000, "level": -10}]}
+    });
+    let (_, headset) = applied(&request, headset);
+    let sent = ["58 00 a0 00", "58 00 a0 06 14 14 00 0a 0d 10"];
+    assert_eq!(headset.changed, sent.map(unhex));
+}
+
+#[test]
+fn the_voice_assistant_comes_back_with_the_touch_panel() {
+    let mut headset = all_different();
+    headset.changed.clear();
+    let request = json!({"voice_assistant": "the phone's own", "touch_panel": true});
+    let (_, headset) = applied(&request, headset);
+    let sent = ["94 00 00", "d8 d1 00 00", "94 00 00", "f8 04 30"];
+    assert_eq!(headset.changed, sent.map(unhex));
+}
+
+/// Whatever the status says can be asked for, and is no change.
+#[test]
+fn the_settings_can_be_sent_back_as_they_are() {
+    for mut headset in [FakeHeadset::new(XM5), all_different()] {
+        let (status, _) = status_of(&mut headset);
+        let mut settings = serde_json::to_value(status.settings).unwrap();
+        for state in ["battery", "codec"] {
+            settings.as_object_mut().unwrap().remove(state);
+        }
+        assert_eq!(settings.as_object().unwrap().len(), 12);
+        assert_eq!(plan_for(&settings, &mut headset).unwrap(), Plan::default());
+    }
+}
+
+#[test]
+fn a_request_with_a_mistake_is_refused_whole() {
+    let level = |mode: &str| json!({"noise_control": {"mode": mode, "ambient_level": 5}});
+    let bands = |bands: Value| json!({"equalizer": {"bands": bands}});
+    for (mistake, reason) in [
+        (json!({"factory_reset": true}), "unknown field"),
+        (json!({"battery": {"percent": 100}}), "unknown field"),
+        (json!({"noise_control": {"level": 3}}), "unknown field"),
+        (json!({"dsee": null}), "null"),
+        (json!({"dsee": "on"}), "expected a boolean"),
+        (json!({"noise_button": "off"}), "unknown variant"),
+        (
+            json!({"noise_control": {"mode": "loud"}}),
+            "unknown variant",
+        ),
+        (json!([true]), "earcup can't work with this JSON"),
+        (
+            json!({"noise_control": {"ambient_level": 5}}),
+            "the mode would be noise cancelling",
+        ),
+        (level("off"), "the mode would be off"),
+        (
+            json!({"noise_control": {"focus_on_voice": true}}),
+            "only be set in ambient sound mode",
+        ),
+        (
+            json!({"noise_control": {"mode": "ambient sound", "ambient_level": 0}}),
+            "from 1 to 20",
+        ),
+        (
+            json!({"noise_control": {"mode": "ambient sound", "ambient_level": 21}}),
+            "from 1 to 20",
+        ),
+        (
+            json!({"equalizer": {"preset": "Rock"}}),
+            "can't be \"Rock\". It can be \"Off\", \"Bright\"",
+        ),
+        (
+            json!({"equalizer": {"preset": "Bright", "clear_bass": 1}}),
+            "the levels of Bright are fixed",
+        ),
+        (bands(json!([{"hz": 500, "level": 1}])), "no band 500 Hz"),
+        (bands(json!([{"hz": 400, "level": 11}])), "from -10 to 10"),
+        (
+            bands(json!([{"hz": 400, "level": 1}, {"hz": 400, "level": 2}])),
+            "given twice",
+        ),
+        (json!({"connection_priority": "low latency"}), "can't be"),
+        (json!({"auto_power_off": "after 1 hour"}), "can't be"),
+        (json!({"voice_assistant": "Google Assistant"}), "can't be"),
+        (
+            json!({"voice_assistant": "the phone's own", "touch_panel": false}),
+            "needs the touch panel",
+        ),
+    ] {
+        // Next to something that's fine.
+        let mut request = mistake.clone();
+        if let Some(request) = request.as_object_mut() {
+            request.insert("multipoint".to_owned(), json!(false));
+        }
+        let error = plan_for(&request, &mut FakeHeadset::new(XM5)).unwrap_err();
+        assert_eq!(kind(&error), Kind::Invalid, "{mistake}");
+        let error = error.to_string();
+        assert!(error.starts_with("nothing changed: "), "{error}");
+        assert!(error.contains(reason), "{mistake}: {error}");
+    }
+
+    for text in ["", "{", "{\"dsee\": true, \"dsee\": false}", "{} {}"] {
+        let error = Request::parse(text).unwrap_err();
+        assert_eq!(kind(&error), Kind::Invalid, "{text}");
+    }
+
+    // The voice assistant while the touch panel is off and stays off.
+    let request = json!({"voice_assistant": "the phone's own"});
+    let error = plan_for(&request, &mut all_different()).unwrap_err();
+    assert!(error.to_string().contains("needs the touch panel"));
+
+    // What this headset doesn't have.
+    let recording = XM5.replace(" e2 0f ", " 15 0f ");
+    let error = plan_for(&json!({"dsee": false}), &mut FakeHeadset::new(&recording)).unwrap_err();
+    assert!(error.to_string().contains("can't change dsee"), "{error}");
+}
+
+#[test]
+fn the_report_says_what_went_wrong() {
+    let request = json!({
+        "dsee": false,
+        "speak_to_chat": {"on": true},
+        "pause_when_removed": false,
+        "multipoint": false,
+    });
+    let failures = |report: &Value| -> Vec<(String, String)> {
+        let failed = report["failed"].as_array().unwrap().iter();
+        let text = |value: &Value| value.as_str().unwrap().to_owned();
+        failed
+            .map(|f| (text(&f["setting"]), text(&f["error"]["kind"])))
+            .collect()
+    };
+    let settings = |list: &Value| -> Vec<String> {
+        let list = list.as_array().unwrap().iter();
+        list.map(|c| c["setting"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let is = |setting: &str, kind: &str| vec![(setting.to_owned(), kind.to_owned())];
+
+    // One that doesn't stick doesn't stop the others.
+    let mut headset = as_measured();
+    headset.refuse = Some([0xe8, 0x01]);
+    let (report, _) = applied(&request, headset);
+    assert_eq!(failures(&report), is("dsee", "not_kept"));
+    assert_eq!(
+        report["failed"][0]["error"]["message"],
+        "the headset didn't keep the change: asked for off, but it has on"
+    );
+    assert_eq!(
+        (
+            &report["failed"][0]["before"],
+            &report["failed"][0]["wanted"]
+        ),
+        (&json!(true), &json!(false))
+    );
+    let others = ["speak_to_chat", "pause_when_removed", "multipoint"];
+    assert_eq!(settings(&report["applied"]), others);
+
+    // A lost connection does.
+    let mut headset = as_measured();
+    headset.leave_at = Some([0xf8, 0x0c]);
+    let (report, _) = applied(&request, headset);
+    assert_eq!(settings(&report["applied"]), ["dsee"]);
+    assert_eq!(failures(&report), is("speak_to_chat", "unsure"));
+    let left = json!([
+        {"setting": "pause_when_removed", "before": true, "wanted": false},
+        {"setting": "multipoint", "before": true, "wanted": false},
+    ]);
+    assert_eq!(report["not_tried"], left);
+
+    // Also when it stays away after a yes.
+    let mut headset = as_measured();
+    headset.leave_at = Some([0xd8, 0xd2]);
+    let (report, _) = applied(&json!({"multipoint": false}), headset);
+    assert_eq!(failures(&report), is("multipoint", "unsure"));
+
+    // A question that earcup doesn't answer.
+    let mut headset = FakeHeadset::new(XM5);
+    headset.changes = Some(OnChange::AskThis(0x06));
+    let (report, _) = applied(&json!({"dsee": false}), headset);
+    assert_eq!(failures(&report), is("dsee", "question"));
+
+    // One that was changed to an unknown value since: nothing is sent.
+    let mut headset = as_measured();
+    let plan = plan_for(&json!({"dsee": false}), &mut headset).unwrap();
+    let headset = headset.with(&[0xe6, 0x01], Some(&[0xe7, 0x01, 7]));
+    let (done, headset) = carried_out(&plan, headset);
+    assert_eq!(kind_of_change(&done.failed[0].1), Kind::NotSent);
+    assert_eq!(headset.changed, [[0; 0]; 0]);
+}
+
+#[test]
+fn errors_have_a_kind() {
+    let mut silent = FakeHeadset::new(XM5);
+    silent.lose = usize::MAX;
+    let error = read_from(&mut silent).unwrap_err();
+    assert_eq!(kind(&error), Kind::ConnectionLost);
+
+    let mut closed = FakeHeadset::new(XM5);
+    closed.closed = true;
+    let error = read_from(&mut closed).unwrap_err();
+    assert_eq!(kind(&error), Kind::ConnectionLost);
+
+    let mut older = FakeHeadset::new(XM5).with(&[0, 0], Some(&[1, 0, 0x70, 0]));
+    let error = read_from(&mut older).unwrap_err();
+    assert_eq!(kind(&error), Kind::Unsupported);
+
+    let directory = TestDir::new("kinds");
+    let error = latest(&directory.0, "WH-1000XM5").unwrap_err();
+    assert_eq!(kind(&error), Kind::NoBackup);
 }
