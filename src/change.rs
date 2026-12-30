@@ -7,9 +7,9 @@ use std::str::FromStr;
 use anyhow::{Context, Result, bail};
 
 use crate::query::{NOISE_CONTROL, Table};
-use crate::readout::{Bytes, Functions, Replies};
+use crate::readout::{Functions, to_hex};
 use crate::session::{Link, Session};
-use crate::settings::rows;
+use crate::settings::{self, NoiseControl, NoiseMode};
 
 /// The list, as command and subject in table 1. `docs/PLAN.md` has the ones agreed for later.
 const fn is_allowed(command: u8, subject: u8) -> bool {
@@ -34,15 +34,21 @@ impl Change {
         Self { bytes }
     }
 
-    /// The noise control as `current` (the reply to [`NOISE_CONTROL`]) has it, with another
-    /// level. The headset takes these settings only all together. `None` if `current` has
-    /// anything unknown in it, which would otherwise be sent back.
-    pub fn ambient_level(current: &[u8], level: AmbientLevel) -> Option<Self> {
-        // The byte after the subject is 0 while a slider is being dragged and 1 when it's done.
-        let [0x67, 0x17, _, on @ 0..=1, mode @ 0..=1, voice @ 0..=1, _] = *current else {
-            return None;
+    /// The headset takes the noise control settings only all together. `None` if the level isn't
+    /// one: a headset may report 0 outside ambient sound mode, but there it has to be 1 to 20.
+    fn noise_control(wanted: &NoiseControl) -> Option<Self> {
+        let (on, mode, lowest) = match wanted.mode {
+            NoiseMode::Off => (0, 0, 0),
+            NoiseMode::Cancelling => (1, 0, 0),
+            NoiseMode::Ambient => (1, 1, 1),
         };
-        Some(Self::new::<0x68, 0x17>(&[1, on, mode, voice, level.0]))
+        let level = wanted.ambient_level;
+        if !(lowest..=20).contains(&level) || wanted.auto_ambient.is_some() {
+            return None;
+        }
+        let voice = u8::from(wanted.focus_on_voice);
+        // The first value is 0 while a slider is being dragged and 1 when it's done.
+        Some(Self::new::<0x68, 0x17>(&[1, on, mode, voice, level]))
     }
 
     pub const fn table(&self) -> Table {
@@ -58,13 +64,6 @@ impl Change {
         kind == self.table() as u8
             && message.first() == Some(&(self.bytes[0] + 1))
             && message[1..] == self.bytes[1..]
-    }
-
-    /// The reply to the matching GET once the change is made: the command minus one.
-    fn expected_reply(&self) -> Vec<u8> {
-        let mut reply = self.bytes.clone();
-        reply[0] -= 1;
-        reply
     }
 }
 
@@ -83,66 +82,85 @@ impl FromStr for AmbientLevel {
     }
 }
 
-/// The replies about a setting before and after a change. They are the same if there was
-/// nothing to change.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Changed {
-    pub before: Vec<u8>,
-    pub after: Vec<u8>,
+/// One part of the noise control settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoiseSetting {
+    Mode(NoiseMode),
+    FocusOnVoice(bool),
+    AmbientLevel(AmbientLevel),
 }
 
-/// Changes the ambient level and nothing else, and reads it back. Only in ambient sound mode:
-/// with noise cancelling on, the WH-1000XM5 acknowledges the message and keeps the old level.
-pub fn set_ambient_level<L: Link>(
+/// The settings before and after a change. They are the same if there was nothing to change.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Changed<T> {
+    pub before: T,
+    pub after: T,
+}
+
+/// Changes one noise control setting, leaves the others alone, and reads them back.
+///
+/// The level and focus on voice only in ambient sound mode. With noise cancelling on, the
+/// WH-1000XM5 acknowledges another level and keeps the old one, and the apps in `docs/PLAN.md` offer
+/// neither outside that mode.
+pub fn set_noise_control<L: Link>(
     session: &mut Session<L>,
     functions: &Functions,
-    level: AmbientLevel,
-) -> Result<Changed> {
+    setting: NoiseSetting,
+) -> Result<Changed<NoiseControl>> {
     if !NOISE_CONTROL.applies(functions.of(Table::One)) {
-        bail!("earcup can't change the ambient level of this headset yet");
+        bail!("earcup can't change the noise control of this headset yet");
     }
-    let query = &NOISE_CONTROL.query;
-    let before = session.ask(query)?;
-    let before = before.context("the headset didn't tell its noise control settings")?;
-    let change = Change::ambient_level(&before, level).with_context(|| {
-        let reply = crate::readout::to_hex(&before);
-        format!("nothing changed: earcup doesn't understand the noise control reply {reply}")
-    })?;
-    if before.last() == Some(&level.0) {
-        return Ok(Changed {
-            after: before.clone(),
-            before,
-        });
-    }
+    let reply = session.ask(&NOISE_CONTROL.query)?;
+    let reply = reply.context("the headset didn't tell its noise control settings")?;
+    let not_understood = || {
+        let reply = to_hex(&reply);
+        format!("nothing changed: earcup can't work with the noise control reply {reply}")
+    };
+    let before = decode(&reply).with_context(not_understood)?;
 
-    if before[3..5] != [1, 1] {
+    let mut wanted = before;
+    let only_in_ambient = match setting {
+        NoiseSetting::Mode(mode) => {
+            wanted.mode = mode;
+            None
+        }
+        NoiseSetting::FocusOnVoice(on) => {
+            wanted.focus_on_voice = on;
+            Some("focus on voice")
+        }
+        NoiseSetting::AmbientLevel(level) => {
+            wanted.ambient_level = level.0;
+            Some("the ambient level")
+        }
+    };
+    if wanted == before {
+        let after = before;
+        return Ok(Changed { before, after });
+    }
+    if let Some(what) = only_in_ambient
+        && before.mode != NoiseMode::Ambient
+    {
         bail!(
-            "nothing changed: the level can only be set in ambient sound mode, and it's {} now. \
-             The headset's button switches it",
-            describe(&before)
+            "nothing changed: {what} can only be set in ambient sound mode, and noise control is \
+             {before} now. `earcup set noise-control ambient` switches it"
         );
     }
+    let change = Change::noise_control(&wanted).with_context(not_understood)?;
 
-    let unsure = "the ambient level may or may not have changed; `earcup` shows it";
+    let unsure = "the noise control may or may not have changed; `earcup` shows it";
     session.change(&change).context(unsure)?;
-    let after = session.ask(query).context(unsure)?.context(unsure)?;
-    let wanted = change.expected_reply();
-    // All but the third byte, which isn't a setting.
-    if after.get(..2) != wanted.get(..2) || after.get(3..) != wanted.get(3..) {
-        bail!(
-            "the headset didn't keep the change: asked for {}, but it has {}",
-            describe(&wanted),
-            describe(&after)
-        );
+    let reply = session.ask(&NOISE_CONTROL.query).context(unsure)?;
+    let after = reply.as_deref().and_then(decode).context(unsure)?;
+    if after != wanted {
+        bail!("the headset didn't keep the change: asked for {wanted}, but it has {after}");
     }
     Ok(Changed { before, after })
 }
 
-/// A noise control reply in words.
-fn describe(reply: &[u8]) -> String {
-    let replies = Replies::from([(NOISE_CONTROL.key.to_owned(), Bytes(reply.to_vec()))]);
-    let rows = rows(&replies).into_iter();
-    rows.map(|(_, value)| value).collect()
+/// The reply to [`NOISE_CONTROL`], if it is exactly what earcup knows.
+fn decode(reply: &[u8]) -> Option<NoiseControl> {
+    let known = reply.starts_with(&[0x67, 0x17]) && reply.len() == 7;
+    settings::noise_control(reply).filter(|_| known)
 }
 
 #[cfg(test)]
@@ -174,24 +192,43 @@ mod tests {
     }
 
     #[test]
-    fn only_the_level_differs_from_what_was_read() {
-        let change = |reply: &[u8]| Change::ambient_level(reply, AmbientLevel(9));
-        for (on, mode, voice) in [(0, 0, 0), (1, 0, 0), (1, 1, 0), (1, 1, 1), (0, 1, 1)] {
-            for settled in [0, 1] {
-                let made = change(&[0x67, 0x17, settled, on, mode, voice, 20]).unwrap();
-                assert_eq!(made.payload(), [0x68, 0x17, 1, on, mode, voice, 9]);
-            }
+    fn noise_control_messages() {
+        use NoiseMode::{Ambient, Cancelling, Off};
+        for (mode, focus_on_voice, ambient_level, expected) in [
+            (Off, false, 20, Some([0x68, 0x17, 1, 0, 0, 0, 20])),
+            (Off, true, 0, Some([0x68, 0x17, 1, 0, 0, 1, 0])),
+            (Cancelling, false, 0, Some([0x68, 0x17, 1, 1, 0, 0, 0])),
+            (Cancelling, true, 9, Some([0x68, 0x17, 1, 1, 0, 1, 9])),
+            (Ambient, false, 1, Some([0x68, 0x17, 1, 1, 1, 0, 1])),
+            (Ambient, true, 20, Some([0x68, 0x17, 1, 1, 1, 1, 20])),
+            (Ambient, false, 0, None),
+            (Ambient, false, 21, None),
+            (Off, false, 21, None),
+        ] {
+            let wanted = NoiseControl {
+                mode,
+                ambient_level,
+                focus_on_voice,
+                auto_ambient: None,
+            };
+            let made = Change::noise_control(&wanted);
+            let made = made.as_ref().map(Change::payload);
+            assert_eq!(made, expected.as_ref().map(|e| &e[..]), "{wanted}");
         }
+    }
+
+    #[test]
+    fn unknown_replies_are_not_sent_back() {
         for unknown in [
             &[0x67, 0x17, 1, 2, 0, 0, 20][..],
             &[0x67, 0x17, 1, 1, 2, 0, 20],
             &[0x67, 0x17, 1, 1, 0, 2, 20],
             &[0x67, 0x17, 1, 1, 0, 0],
             &[0x67, 0x17, 1, 1, 0, 0, 20, 0],
-            &[0x67, 0x19, 1, 1, 0, 0, 20],
+            &[0x67, 0x19, 1, 1, 0, 0, 20, 0, 0],
             &[],
         ] {
-            assert_eq!(change(unknown), None, "{unknown:02x?}");
+            assert_eq!(decode(unknown), None, "{unknown:02x?}");
         }
     }
 }

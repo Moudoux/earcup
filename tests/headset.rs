@@ -9,11 +9,11 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use earcup::backup::{Backup, differences, ensure, latest};
-use earcup::change::{Changed, set_ambient_level};
+use earcup::change::{Changed, NoiseSetting, set_noise_control};
 use earcup::frame::{ACK, Decoder, Frame};
 use earcup::readout::{Bytes, Readout, Replies, identify, read};
 use earcup::session::{Link, Session};
-use earcup::settings::{Settings, rows};
+use earcup::settings::{NoiseControl, NoiseMode, Settings, rows};
 
 const XM5: &str = include_str!("data/wh-1000xm5-2.3.1.txt");
 
@@ -141,7 +141,7 @@ impl Link for &mut FakeHeadset {
                     frame.kind == 0x0c
                         && matches!(
                             frame.payload[..],
-                            [0x68, 0x17, 1, 0..=1, 0..=1, 0..=1, 1..=20]
+                            [0x68, 0x17, 1, 0..=1, 0..=1, 0..=1, 0..=20]
                         ),
                     "not an agreed change: {frame:02x?}"
                 );
@@ -282,12 +282,12 @@ fn noise_control_of_an_xm6() {
     let auto = decode("67 19 01 01 01 00 14 01 00");
     assert_eq!(
         (auto.mode, auto.auto_ambient),
-        ("ambient sound", Some(true))
+        (NoiseMode::Ambient, Some(true))
     );
     let off = decode("67 19 01 00 01 01 05 00 00");
     assert_eq!(
         (off.mode, off.ambient_level, off.focus_on_voice),
-        ("off", 5, true)
+        (NoiseMode::Off, 5, true)
     );
 }
 
@@ -405,11 +405,15 @@ fn differences_name_the_setting() {
     assert_eq!(found, [expected], "the battery level isn't a setting");
 }
 
-fn set_level(headset: &mut FakeHeadset, level: &str) -> anyhow::Result<Changed> {
+fn set_level(headset: &mut FakeHeadset, level: &str) -> anyhow::Result<Changed<NoiseControl>> {
+    set(headset, NoiseSetting::AmbientLevel(level.parse().unwrap()))
+}
+
+fn set(headset: &mut FakeHeadset, setting: NoiseSetting) -> anyhow::Result<Changed<NoiseControl>> {
     let short = Duration::from_millis(20);
     let mut session = Session::new(headset).with_waits(short, short);
     let functions = identify(&mut session)?.functions;
-    set_ambient_level(&mut session, &functions, level.parse().unwrap())
+    set_noise_control(&mut session, &functions, setting)
 }
 
 /// In ambient sound mode at level 20, unlike the recording.
@@ -427,8 +431,14 @@ fn changes_the_ambient_level_only() {
             let mut headset = changeable(on_change);
             headset.chatty = chatty;
             let changed = set_level(&mut headset, "12").unwrap();
-            assert_eq!(changed.before, unhex("67 17 01 01 01 00 14"));
-            assert_eq!(changed.after, unhex("67 17 01 01 01 00 0c"));
+            assert_eq!(
+                changed.before.to_string(),
+                "ambient sound (ambient level 20)"
+            );
+            assert_eq!(
+                changed.after.to_string(),
+                "ambient sound (ambient level 12)"
+            );
             assert_eq!(headset.changed, [unhex("68 17 01 01 01 00 0c")]);
             assert_eq!(headset.acks, headset.sent, "every message gets one ACK");
 
@@ -450,7 +460,7 @@ fn changes_the_ambient_level_only() {
 fn a_lost_change_is_sent_again() {
     let mut headset = changeable(OnChange::LoseThenMake);
     let changed = set_level(&mut headset, "12").unwrap();
-    assert_eq!(changed.after.last(), Some(&12));
+    assert_eq!(changed.after.ambient_level, 12);
     assert!(headset.changes == Some(OnChange::Make), "it was lost once");
     assert_eq!(headset.changed.len(), 1);
 }
@@ -489,18 +499,25 @@ fn an_unanswered_change_is_reported_as_unsure() {
 
 /// The fake fails the test if any change is sent here.
 #[test]
-fn the_level_is_refused_outside_ambient_sound_mode() {
+fn the_level_and_focus_on_voice_are_refused_outside_ambient_sound_mode() {
     for (reply, mode) in [
         ("67 17 01 01 00 00 14", "noise cancelling"),
         ("67 17 01 00 01 00 14", "off"),
     ] {
-        let mut headset = FakeHeadset::new(XM5).with(&NOISE_GET, Some(&unhex(reply)));
-        let error = set_level(&mut headset, "12").unwrap_err().to_string();
+        let headset_like = |reply| FakeHeadset::new(XM5).with(&NOISE_GET, Some(&unhex(reply)));
+        let error = set_level(&mut headset_like(reply), "12")
+            .unwrap_err()
+            .to_string();
         assert!(
             error.contains("only be set in ambient sound mode"),
             "{error}"
         );
         assert!(error.contains(mode), "{error}");
+        let error = set(&mut headset_like(reply), NoiseSetting::FocusOnVoice(true)).unwrap_err();
+        assert!(
+            error.to_string().contains("focus on voice can only"),
+            "{error}"
+        );
     }
 }
 
@@ -529,4 +546,44 @@ fn a_change_makes_a_backup_only_if_there_is_none() {
     let made = ensure_backup().expect("a first backup");
     assert_eq!(latest(&directory.0, "WH-1000XM5").unwrap().0, made);
     assert_eq!(ensure_backup(), None);
+}
+
+#[test]
+fn switches_the_mode_and_focus_on_voice() {
+    use NoiseMode::{Ambient, Cancelling, Off};
+    let mut headset = FakeHeadset::new(XM5);
+    headset.changes = Some(OnChange::Make);
+    for (setting, sent) in [
+        (NoiseSetting::Mode(Ambient), "68 17 01 01 01 00 14"),
+        (NoiseSetting::FocusOnVoice(true), "68 17 01 01 01 01 14"),
+        (NoiseSetting::Mode(Off), "68 17 01 00 00 01 14"),
+        (NoiseSetting::Mode(Cancelling), "68 17 01 01 00 01 14"),
+        (NoiseSetting::Mode(Ambient), "68 17 01 01 01 01 14"),
+        (NoiseSetting::FocusOnVoice(false), "68 17 01 01 01 00 14"),
+    ] {
+        headset.expected = 0;
+        set(&mut headset, setting).unwrap();
+        assert_eq!(headset.changed.pop().unwrap(), unhex(sent), "{setting:?}");
+        // Again: there is nothing left to change.
+        headset.expected = 0;
+        let again = set(&mut headset, setting).unwrap();
+        assert_eq!(again.before, again.after);
+        assert!(headset.changed.is_empty());
+    }
+}
+
+/// Once off, the headset may still report which mode it was in.
+#[test]
+fn off_is_off_whatever_mode_comes_with_it() {
+    let mut headset = changeable(OnChange::MakeAndSwitchMode);
+    let changed = set(&mut headset, NoiseSetting::Mode(NoiseMode::Off)).unwrap();
+    assert_eq!(changed.after.mode, NoiseMode::Off);
+}
+
+/// The fake fails the test if any change is sent here.
+#[test]
+fn a_reported_level_of_0_is_not_used_for_ambient_sound() {
+    let mut headset = FakeHeadset::new(XM5).with(&NOISE_GET, Some(&unhex("67 17 01 01 00 00 00")));
+    let error = set(&mut headset, NoiseSetting::Mode(NoiseMode::Ambient)).unwrap_err();
+    assert!(error.to_string().contains("nothing changed"), "{error}");
 }

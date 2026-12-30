@@ -1,6 +1,8 @@
 //! What the replies mean. A reply that is too short or has an unknown value is left out here
 //! (and shown as bytes by [`rows`]), never guessed.
 
+use std::fmt::{self, Display};
+
 use serde::Serialize;
 
 use crate::query::ITEMS;
@@ -47,16 +49,48 @@ pub struct Battery {
     pub charging: bool,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum NoiseMode {
+    #[serde(rename = "off")]
+    Off,
+    #[serde(rename = "noise cancelling")]
+    Cancelling,
+    #[serde(rename = "ambient sound")]
+    Ambient,
+}
+
+impl Display for NoiseMode {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(match self {
+            Self::Off => "off",
+            Self::Cancelling => "noise cancelling",
+            Self::Ambient => "ambient sound",
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct NoiseControl {
-    /// `off`, `noise cancelling` or `ambient sound`.
-    pub mode: &'static str,
+    pub mode: NoiseMode,
     /// Used in ambient sound mode, but kept in the others too.
     pub ambient_level: u8,
     pub focus_on_voice: bool,
     /// Only on headsets that adjust the level by themselves (WH-1000XM6).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_ambient: Option<bool>,
+}
+
+impl Display for NoiseControl {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{} (ambient level {}", self.mode, self.ambient_level)?;
+        if self.focus_on_voice {
+            f.write_str(", focus on voice")?;
+        }
+        if self.auto_ambient == Some(true) {
+            f.write_str(", automatic")?;
+        }
+        f.write_str(")")
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -151,11 +185,11 @@ fn codec(byte: u8) -> Option<&'static str> {
 
 /// `67 <type> <changing> <on> <mode> <voice> <level>`; type 19 (WH-1000XM6) adds `<auto>
 /// <sensitivity>`.
-fn noise_control(reply: &[u8]) -> Option<NoiseControl> {
+pub(crate) fn noise_control(reply: &[u8]) -> Option<NoiseControl> {
     let mode = match (on_is_one(*reply.get(3)?)?, reply.get(4)?) {
-        (false, _) => "off",
-        (true, 0) => "noise cancelling",
-        (true, 1) => "ambient sound",
+        (false, _) => NoiseMode::Off,
+        (true, 0) => NoiseMode::Cancelling,
+        (true, 1) => NoiseMode::Ambient,
         _ => return None,
     };
     Some(NoiseControl {
@@ -350,22 +384,7 @@ pub fn rows(replies: &Replies) -> Vec<(String, String)> {
     add(
         "noise_control",
         "Noise control",
-        settings.noise_control.as_ref().map(|n| {
-            let voice = if n.focus_on_voice {
-                ", focus on voice"
-            } else {
-                ""
-            };
-            let auto = if n.auto_ambient == Some(true) {
-                ", automatic"
-            } else {
-                ""
-            };
-            format!(
-                "{} (ambient level {}{voice}{auto})",
-                n.mode, n.ambient_level
-            )
-        }),
+        settings.noise_control.map(|n| n.to_string()),
     );
     add(
         "noise_button",

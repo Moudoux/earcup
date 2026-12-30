@@ -4,17 +4,17 @@ use std::process::ExitCode;
 use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
 
 use earcup::backup::{self, Backup};
 use earcup::bluetooth::{Address, Rfcomm, connected_devices, service_channel};
-use earcup::change::{self, AmbientLevel};
+use earcup::change::{self, AmbientLevel, NoiseSetting};
 use earcup::functions;
-use earcup::query::{NOISE_CONTROL, Table};
-use earcup::readout::{self, Bytes, Replies};
+use earcup::query::Table;
+use earcup::readout;
 use earcup::session::Session;
-use earcup::settings::{NoiseControl, Settings, rows};
+use earcup::settings::{NoiseMode, Settings, rows};
 
 /// Read, back up and change the settings of Sony WH-1000XM headphones.
 ///
@@ -63,11 +63,28 @@ enum Command {
 
 #[derive(Subcommand)]
 enum Setting {
+    /// Noise cancelling, ambient sound or neither
+    NoiseControl { mode: Mode },
+    /// Let voices through more; only while in ambient sound mode
+    FocusOnVoice { state: Switch },
     /// How much of the surroundings you hear; only while in ambient sound mode
     AmbientLevel {
         /// 1 to 20
         level: AmbientLevel,
     },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Mode {
+    Cancelling,
+    Ambient,
+    Off,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Switch {
+    On,
+    Off,
 }
 
 fn main() -> ExitCode {
@@ -170,31 +187,67 @@ fn run(cli: &Cli) -> Result<(String, ExitCode)> {
                 format!("Changed since {}\n\n{}", path.display(), table(&lines))
             }
         }
-        Command::Set(Setting::AmbientLevel { level }) => {
+        Command::Set(setting) => {
             let headset = readout::identify(&mut session)?;
             let directory = backup::directory()?;
             if let Some(path) = backup::ensure(&mut session, &directory, &headset.model)? {
                 eprintln!("earcup: saved a backup to {} first", path.display());
             }
-            let changed = change::set_ambient_level(&mut session, &headset.functions, *level)?;
-            let old = noise_control(changed.before)?.ambient_level;
-            let new = noise_control(changed.after)?.ambient_level;
+            let wanted = match setting {
+                Setting::NoiseControl { mode } => NoiseSetting::Mode(match mode {
+                    Mode::Cancelling => NoiseMode::Cancelling,
+                    Mode::Ambient => NoiseMode::Ambient,
+                    Mode::Off => NoiseMode::Off,
+                }),
+                Setting::FocusOnVoice { state } => {
+                    NoiseSetting::FocusOnVoice(matches!(state, Switch::On))
+                }
+                Setting::AmbientLevel { level } => NoiseSetting::AmbientLevel(*level),
+            };
+            let changed = change::set_noise_control(&mut session, &headset.functions, wanted)?;
+            let (old, new) = (changed.before, changed.after);
+            let (key, label, old, new) = match setting {
+                Setting::NoiseControl { .. } => {
+                    ("mode", "Noise control", json!(old.mode), json!(new.mode))
+                }
+                Setting::FocusOnVoice { .. } => (
+                    "focus_on_voice",
+                    "Focus on voice",
+                    json!(old.focus_on_voice),
+                    json!(new.focus_on_voice),
+                ),
+                Setting::AmbientLevel { .. } => (
+                    "ambient_level",
+                    "Ambient level",
+                    json!(old.ambient_level),
+                    json!(new.ambient_level),
+                ),
+            };
             if cli.json {
-                pretty(&json!({"setting": "ambient_level", "before": old, "now": new}))?
-            } else if old == new {
-                format!("Ambient level is already {new}\n")
+                pretty(
+                    &json!({"setting": format!("noise_control.{key}"), "before": old, "now": new}),
+                )?
             } else {
-                format!("Ambient level  {old} -> {new}\n")
+                let (old, new) = (plain(&old), plain(&new));
+                if old == new {
+                    format!("{label} is already {new}\n")
+                } else {
+                    format!("{label}  {old} -> {new}\n")
+                }
             }
         }
     };
     Ok((text, code))
 }
 
-fn noise_control(reply: Vec<u8>) -> Result<NoiseControl> {
-    let replies = Replies::from([(NOISE_CONTROL.key.to_owned(), Bytes(reply))]);
-    let decoded = Settings::decode(&replies).noise_control;
-    decoded.context("the headset sent noise control settings earcup doesn't understand")
+/// A JSON value as people write it.
+fn plain(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Bool(true) => "on".to_owned(),
+        serde_json::Value::Bool(false) => "off".to_owned(),
+        serde_json::Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
 }
 
 fn connect(device: Option<Address>) -> Result<Rfcomm> {

@@ -80,14 +80,14 @@ A backup holds the active preset only; that is enough (decided 2026-12-30).
 
 ## 4. Changes
 
-**The closed list** (agreed 2026-12-30). A message joins `is_allowed` in `src/change.rs` only when its step comes. Only
-the ambient level has been sent to a headset. Sources: mos9527 (`HeadphonesV2.cpp`), and Gadgetbridge
+**The closed list** (agreed 2026-12-30). A message joins `is_allowed` in `src/change.rs` only when its step comes. Those
+marked yes have been sent to an XM5 and stuck. Sources: mos9527 (`HeadphonesV2.cpp`), and Gadgetbridge
 (`SonyProtocolImplV2.java`, its GitHub copy of December 2024).
 
 | Setting | Message | Source | In the code |
 |---|---|---|---|
 | Ambient level | `68 17 01 E M V L`, the rest as read just before | both | yes |
-| Noise control mode, focus on voice | the same | both | |
+| Noise control mode, focus on voice | the same; off is E 0 and M 0 | both | yes |
 | Noise button | `68 30 V` | mos9527 | |
 | Equaliser preset | `58 00 P 00` | both | |
 | Equaliser levels, of Manual and Custom only | `58 00 P N L...` | both | |
@@ -116,12 +116,17 @@ the newest, which is what `earcup diff` compares with. The old value is printed 
 XM5's message); the XM6's (`6d`, `68 19`) waits for someone to try it.
 It can only be set in ambient sound mode. With noise cancelling on, the XM5 acknowledges the message, but announces and
 keeps the old level (measured, 20 to 19), so earcup refuses before sending anything.
+The same goes for focus on voice: both apps offer it in ambient sound mode only (source; outside it not tried).
+
+**Modes** (measured on the XM5, all three and back). The level reported with noise cancelling on is the one ambient sound
+will have: set to 10 in ambient sound, it was still 10 with noise cancelling on and after switching back. So a restore of
+another level while noise cancelling is on has to switch to ambient sound, set the level and switch back.
 
 ## 5. Steps
 
 1. **Reading and backups** (0.1). Done, except trying it on an XM6.
-2. **Changing settings**, as in section 4. The ambient level first, because it's easy to hear and undo (done on the
-   XM5 in ambient sound mode). Then noise control, the equaliser, the switches, auto power off.
+2. **Changing settings**, as in section 4. Done on the XM5: the ambient level, noise control mode and focus
+   on voice. Then the noise button, the equaliser, the switches, auto power off.
 3. **Restore** from a backup: show the differences, ask, then write only those.
 4. **KDE.** Not designed. Likely a Plasma widget that runs `earcup --json`. A daemon only if it has to follow changes
    live (the headset does send notifications while connected).
@@ -129,10 +134,7 @@ keeps the old level (measured, 20 to 19), so earcup refuses before sending anyth
 ## 6. Open questions
 
 - Whether the ambient level can be changed while noise control is off (unknown; refused for now).
-- Whether the level reported with noise cancelling on is the one ambient sound will have (unknown: both were 20). A restore
-  needs to know: it may have to switch to ambient sound, set the level and switch back.
 - Whether switching multipoint needs an answer to an alert from the headset (mos9527 listens for one).
-
 - How two apps get along: what happens when Sony's app is connected at the same time (unknown).
 - `f8 0c` for Speak-to-Chat: Gadgetbridge sends `f8 0c V 01`, mos9527 the same (1 = no preview).
 - Whether choosing a preset with zero levels (`58 00 P 00`) leaves its stored levels alone (source says so by usage;
