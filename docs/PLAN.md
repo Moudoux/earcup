@@ -94,7 +94,7 @@ marked yes have been sent to an XM5 and stuck. Sources: mos9527 (`HeadphonesV2.c
 | Equaliser levels, of Manual and Custom only | `58 00 P N L...` | both | yes |
 | DSEE | `e8 01 V` | both | yes |
 | Speak-to-Chat, its options | `f8 0c V 01`, `fc 0c S T` | both | yes |
-| Pause when removed | `f8 01 V` | both | |
+| Pause when removed | `f8 01 V` | both | yes |
 | Touch panel, multipoint | `d8 dN 00 V`, N found by name | both | |
 | Voice guidance (table 2) | `48 01 V` | both | |
 | Connection priority | `e8 00 V` | mos9527 | |
@@ -162,11 +162,15 @@ its listening modes). earcup doesn't ask; reading back is what counts.
   the XM5 takes and keeps them while it's off too (measured), so a restore needn't switch it on. The values not named
   above are from both sources.
 
+**Pause when removed** (measured on the XM5, off and back), `f8 01 V`, **0 = on**, for function `f1`: `earcup set
+pause-when-removed on|off`. Another one that shares `f8` with the factory reset; only the pair `f8 01` is on the list.
+The XM5 announces it as `f9 01 V` and reads back the same. Auto power off when taken off doesn't change with it.
+
 ## 5. Steps
 
 1. **Reading and backups** (0.1). Done, except trying it on an XM6.
 2. **Changing settings**, as in section 4. Done on the XM5: the noise control mode, ambient level, focus on
-   voice, noise button, equaliser, DSEE and Speak-to-Chat. Then the other switches, auto power off.
+   voice, noise button, equaliser, DSEE, Speak-to-Chat and pause when removed. Then the other switches, auto power off.
 3. **Restore** from a backup: show the differences, ask, then write only those.
 4. **KDE.** Not designed. Likely a Plasma widget that runs `earcup --json`. A daemon only if it has to follow changes
    live (the headset does send notifications while connected).

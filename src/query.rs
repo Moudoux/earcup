@@ -147,6 +147,13 @@ pub const SPEAK_TO_CHAT_CONFIG: Item = Item::setting(
     Query::new(Table::One, 0xfa, 0x0c),
 );
 
+/// Pausing the music when the headphones are taken off.
+pub const PAUSE_WHEN_REMOVED: Item = Item::setting(
+    "pause_when_removed",
+    &[0xf1],
+    Query::new(Table::One, 0xf6, 0x01),
+);
+
 const ANY_PRESET_EQ: &[u8] = &[0x50, 0x52, 0x57];
 
 /// The equaliser: the active preset and its levels. The other presets' can't be asked for.
@@ -201,7 +208,7 @@ pub const ITEMS: &[Item] = {
         Item::setting("connection_priority", &[0xe1], Query::new(One, 0xe6, 0x00)).unless(&[0xe3]),
         SPEAK_TO_CHAT,
         SPEAK_TO_CHAT_CONFIG,
-        Item::setting("pause_when_removed", &[0xf1], Query::new(One, 0xf6, 0x01)),
+        PAUSE_WHEN_REMOVED,
         Item::setting("auto_power_off", &[0x25], Query::new(One, 0x26, 0x05)),
         Item::setting("auto_power_off", &[0x24], Query::new(One, 0x26, 0x04)).unless(&[0x25]),
         Item::setting("voice_assistant", &[0xf4], Query::new(One, 0xf6, 0x04)),

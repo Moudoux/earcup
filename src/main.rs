@@ -103,6 +103,8 @@ enum Setting {
     SpeakToChatSensitivity { sensitivity: Sensitivity },
     /// How long after you stop talking the music comes back
     SpeakToChatTimeout { timeout: Timeout },
+    /// Pause the music when you take the headphones off
+    PauseWhenRemoved { state: Switch },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -304,6 +306,11 @@ fn run(cli: &Cli) -> Result<(String, ExitCode)> {
                         "Speak-to-Chat timeout",
                         values(changed.map(|options| options.timeout))?,
                     )
+                }
+                Setting::PauseWhenRemoved { state } => {
+                    let on = matches!(state, Switch::On);
+                    let changed = change::set_pause_when_removed(&mut session, functions, on)?;
+                    ("pause_when_removed", "Pause when removed", values(changed)?)
                 }
             };
             let (old, new) = (changed.before, changed.after);

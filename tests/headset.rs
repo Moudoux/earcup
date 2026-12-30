@@ -11,10 +11,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use earcup::backup::{Backup, differences, ensure, latest};
 use earcup::change::{
     Changed, ChatOption, ChatOptions, NoiseSetting, set_chat_option, set_dsee, set_levels,
-    set_noise_button, set_noise_control, set_preset, set_speak_to_chat,
+    set_noise_button, set_noise_control, set_pause_when_removed, set_preset, set_speak_to_chat,
 };
 use earcup::frame::{ACK, Decoder, Frame};
-use earcup::readout::{Bytes, Readout, Replies, identify, read};
+use earcup::readout::{Bytes, Functions, Readout, Replies, identify, read};
 use earcup::session::{Link, Session};
 use earcup::settings::{
     Equalizer, NoiseButton, NoiseControl, NoiseMode, Preset, Sensitivity, Settings, Timeout, rows,
@@ -171,6 +171,7 @@ impl Link for &mut FakeHeadset {
                             [0x68, 0x17, 1, 0..=1, 0..=1, 0..=1, 0..=20]
                                 | [0x68, 0x30, 1..=4]
                                 | [0xe8, 0x01, 0..=1]
+                                | [0xf8, 0x01, 0..=1]
                                 | [0xf8, 0x0c, 0..=1, 1]
                                 | [0xfc, 0x0c, 0..=2, 0..=3]
                                 | [0x58, 0x00, 0x00 | 0x10..=0x17 | 0xa0..=0xa2, 0]
@@ -869,12 +870,22 @@ fn levels_that_did_not_stick_are_an_error() {
     );
 }
 
-fn switch_dsee(headset: &mut FakeHeadset, on: bool) -> anyhow::Result<Changed<bool>> {
+/// Makes a change over a new connection.
+fn connected<'a, T>(
+    headset: &'a mut FakeHeadset,
+    change: impl FnOnce(&mut Session<&'a mut FakeHeadset>, &Functions) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
     headset.expected = 0;
     let short = Duration::from_millis(20);
     let mut session = Session::new(headset).with_waits(short, short);
     let functions = identify(&mut session)?.functions;
-    set_dsee(&mut session, &functions, on)
+    change(&mut session, &functions)
+}
+
+fn switch_dsee(headset: &mut FakeHeadset, on: bool) -> anyhow::Result<Changed<bool>> {
+    connected(headset, |session, functions| {
+        set_dsee(session, functions, on)
+    })
 }
 
 #[test]
@@ -929,22 +940,18 @@ fn dsee_that_did_not_stick_is_an_error() {
 }
 
 fn switch_chat(headset: &mut FakeHeadset, on: bool) -> anyhow::Result<Changed<bool>> {
-    headset.expected = 0;
-    let short = Duration::from_millis(20);
-    let mut session = Session::new(headset).with_waits(short, short);
-    let functions = identify(&mut session)?.functions;
-    set_speak_to_chat(&mut session, &functions, on)
+    connected(headset, |session, functions| {
+        set_speak_to_chat(session, functions, on)
+    })
 }
 
 fn chat_option(
     headset: &mut FakeHeadset,
     option: ChatOption,
 ) -> anyhow::Result<Changed<ChatOptions>> {
-    headset.expected = 0;
-    let short = Duration::from_millis(20);
-    let mut session = Session::new(headset).with_waits(short, short);
-    let functions = identify(&mut session)?.functions;
-    set_chat_option(&mut session, &functions, option)
+    connected(headset, |session, functions| {
+        set_chat_option(session, functions, option)
+    })
 }
 
 #[test]
@@ -1030,4 +1037,55 @@ fn speak_to_chat_that_did_not_stick_is_an_error() {
     let expected = "the headset didn't keep the change: asked for sensitivity auto, timeout long, \
                     but it has sensitivity auto, timeout standard";
     assert_eq!(error.to_string(), expected);
+}
+
+fn switch_pause(headset: &mut FakeHeadset, on: bool) -> anyhow::Result<Changed<bool>> {
+    connected(headset, |session, functions| {
+        set_pause_when_removed(session, functions, on)
+    })
+}
+
+#[test]
+fn switches_pause_when_removed_off_and_on() {
+    let before = read_from(&mut FakeHeadset::new(XM5)).unwrap();
+    for on_change in [OnChange::Make, OnChange::MakeSilently] {
+        for chatty in [false, true] {
+            let mut headset = FakeHeadset::new(XM5);
+            (headset.changes, headset.chatty) = (Some(on_change), chatty);
+            let changed = switch_pause(&mut headset, false).unwrap();
+            assert_eq!((changed.before, changed.after), (true, false));
+            headset.expected = 0;
+            let after = read_from(&mut headset).unwrap();
+            let expected = ["Pause when removed", "on", "off"].map(str::to_owned);
+            assert_eq!(
+                differences(&before.replies, &after.replies),
+                [expected.into()]
+            );
+
+            switch_pause(&mut headset, true).unwrap();
+            assert_eq!(headset.changed, [unhex("f8 01 01"), unhex("f8 01 00")]);
+            headset.expected = 0;
+            let after = read_from(&mut headset).unwrap();
+            assert_eq!(differences(&before.replies, &after.replies), []);
+            assert_eq!(headset.acks, headset.sent, "every message gets one ACK");
+        }
+    }
+}
+
+#[test]
+fn pause_when_removed_needs_a_known_state_and_has_to_stick() {
+    // The fake fails the test if any change is sent in these three.
+    let changed = switch_pause(&mut FakeHeadset::new(XM5), true).unwrap();
+    assert_eq!((changed.before, changed.after), (true, true));
+    let mut odd = FakeHeadset::new(XM5).with(&[0xf6, 0x01], Some(&unhex("f7 01 05")));
+    let error = switch_pause(&mut odd, false).unwrap_err().to_string();
+    assert!(error.contains("f7 01 05"), "{error}");
+    let recording = XM5.replace(" f1 23 ", " 15 23 ");
+    let error = switch_pause(&mut FakeHeadset::new(&recording), false).unwrap_err();
+    assert!(error.to_string().contains("can't change"), "{error}");
+
+    let mut headset = FakeHeadset::new(XM5);
+    headset.changes = Some(OnChange::Ignore);
+    let error = switch_pause(&mut headset, false).unwrap_err().to_string();
+    assert!(error.contains("asked for off, but it has on"), "{error}");
 }

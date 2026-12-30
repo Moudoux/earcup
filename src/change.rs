@@ -8,8 +8,8 @@ use std::str::FromStr;
 use anyhow::{Context, Result, bail};
 
 use crate::query::{
-    DSEE, EQ, EQ_BANDS, EQ_CAPABILITY, Item, NOISE_BUTTON, NOISE_CONTROL, SPEAK_TO_CHAT,
-    SPEAK_TO_CHAT_CONFIG, Table,
+    DSEE, EQ, EQ_BANDS, EQ_CAPABILITY, Item, NOISE_BUTTON, NOISE_CONTROL, PAUSE_WHEN_REMOVED,
+    SPEAK_TO_CHAT, SPEAK_TO_CHAT_CONFIG, Table,
 };
 use crate::readout::{Functions, to_hex};
 use crate::session::{Link, Session};
@@ -26,6 +26,7 @@ const fn is_allowed(command: u8, subject: u8) -> bool {
             | (0x68, 0x17) // noise control
             | (0x68, 0x30) // noise button
             | (0xe8, 0x01) // DSEE
+            | (0xf8, 0x01) // pause when removed
             | (0xf8, 0x0c) // Speak-to-Chat
             | (0xfc, 0x0c) // its options
     )
@@ -96,6 +97,11 @@ impl Change {
     /// 0 is on. The last value is a preview mode, off in both sources.
     fn speak_to_chat(on: bool) -> Self {
         Self::new::<0xf8, 0x0c>(&[u8::from(!on), 1])
+    }
+
+    /// 0 is on.
+    fn pause_when_removed(on: bool) -> Self {
+        Self::new::<0xf8, 0x01>(&[u8::from(!on)])
     }
 
     fn chat_options(wanted: ChatOptions) -> Self {
@@ -419,6 +425,23 @@ pub fn set_chat_option<L: Link>(
     make(session, item, decode_chat_options, &change, before, wanted)
 }
 
+/// Switches pausing when the headphones are taken off on or off, and reads it back.
+pub fn set_pause_when_removed<L: Link>(
+    session: &mut Session<L>,
+    functions: &Functions,
+    on: bool,
+) -> Result<Changed<bool>> {
+    let change = Change::pause_when_removed(on);
+    switch(
+        session,
+        functions,
+        &PAUSE_WHEN_REMOVED,
+        decode_pause,
+        &change,
+        on,
+    )
+}
+
 /// Makes a change that switches something on or off, unless it already is.
 fn switch<L: Link>(
     session: &mut Session<L>,
@@ -525,6 +548,14 @@ fn decode_speak_to_chat(reply: &[u8]) -> Option<OnOff> {
     }
 }
 
+/// The reply to [`PAUSE_WHEN_REMOVED`], likewise.
+fn decode_pause(reply: &[u8]) -> Option<OnOff> {
+    match *reply {
+        [0xf7, 0x01, value] => settings::on_is_zero(value).map(OnOff),
+        _ => None,
+    }
+}
+
 /// The reply to [`SPEAK_TO_CHAT_CONFIG`], likewise.
 fn decode_chat_options(reply: &[u8]) -> Option<ChatOptions> {
     match *reply {
@@ -549,6 +580,7 @@ mod tests {
                     (0x68, 0x17),
                     (0x68, 0x30),
                     (0xe8, 0x01),
+                    (0xf8, 0x01),
                     (0xf8, 0x0c),
                     (0xfc, 0x0c),
                 ];
@@ -656,6 +688,25 @@ mod tests {
             &[0xf7, 0x01, 1, 1],
         ] {
             assert_eq!(decode_speak_to_chat(unknown), None, "{unknown:02x?}");
+        }
+    }
+
+    #[test]
+    fn pause_messages_read_back_the_same() {
+        for (on, value) in [(true, 0), (false, 1)] {
+            let change = Change::pause_when_removed(on);
+            assert_eq!(change.payload(), [0xf8, 0x01, value]);
+            assert_eq!(decode_pause(&[0xf7, 0x01, value]), Some(OnOff(on)));
+            assert!(change.is_announced_by(0x0c, &[0xf9, 0x01, value]));
+            assert!(!change.is_announced_by(0x0c, &[0xf9, 0x0c, value, 1]));
+        }
+        for unknown in [
+            &[0xf7, 0x01, 2][..],
+            &[0xf7, 0x01],
+            &[0xf7, 0x01, 1, 1],
+            &[0xf7, 0x0c, 1],
+        ] {
+            assert_eq!(decode_pause(unknown), None, "{unknown:02x?}");
         }
     }
 
