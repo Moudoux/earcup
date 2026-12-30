@@ -1,4 +1,5 @@
-//! One question at a time: send a query, wait for its ACK, then for the reply.
+//! One message at a time: send a query, wait for its ACK, then for the reply. Or send a change,
+//! wait for its ACK, then for the headset to announce it.
 //!
 //! The sender's sequence number is 0 or 1. The receiver acknowledges with the other one, which
 //! is also the number of the sender's next message.
@@ -8,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
+use crate::change::Change;
 use crate::frame::{ACK, Decoder, Frame};
 use crate::query::Query;
 
@@ -18,7 +20,7 @@ pub trait Link {
     fn receive(&mut self, buffer: &mut [u8], timeout: Duration) -> io::Result<usize>;
 }
 
-/// How often a query is sent when no ACK comes.
+/// How often a message is sent when no ACK comes.
 const SENDS: usize = 3;
 
 pub struct Session<L> {
@@ -95,6 +97,43 @@ impl<L: Link> Session<L> {
             }
         }
         Ok(reply)
+    }
+
+    /// Sends a change. It is taken once the headset acknowledged it, but only reading the
+    /// setting again tells whether it was made. The WH-1000XM5 announces it right after the
+    /// ACK, so this waits for that, or until the time is up.
+    pub fn change(&mut self, change: &Change) -> Result<()> {
+        let request = Frame {
+            kind: change.table() as u8,
+            seq: self.seq,
+            payload: change.payload().to_vec(),
+        };
+        let expected = 1 - self.seq;
+        let mut acknowledged = false;
+        let mut announced = false;
+
+        // Sending it again is harmless: it says what the setting is to be, not a step.
+        for _ in 0..SENDS {
+            self.send(&request)?;
+            let until = Instant::now() + self.ack_wait;
+            while !acknowledged && let Some(frame) = self.next(until)? {
+                acknowledged = frame.kind == ACK && frame.seq == expected;
+                announced |= change.is_announced_by(frame.kind, &frame.payload);
+            }
+            if acknowledged {
+                break;
+            }
+        }
+        if !acknowledged {
+            bail!("the headset doesn't respond");
+        }
+        self.seq = expected;
+
+        let until = Instant::now() + self.reply_wait;
+        while !announced && let Some(frame) = self.next(until)? {
+            announced = change.is_announced_by(frame.kind, &frame.payload);
+        }
+        Ok(())
     }
 
     fn send(&mut self, frame: &Frame) -> Result<()> {

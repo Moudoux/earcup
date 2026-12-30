@@ -1,5 +1,6 @@
 //! Runs earcup against a fake headset that answers with recorded replies. The fake speaks the
-//! real framing, and fails the test when it gets anything but a known GET.
+//! real framing, and fails the test when it gets anything but a known GET or, if the test
+//! allows changes, one of the changes agreed in `docs/PLAN.md`.
 
 use std::collections::VecDeque;
 use std::fs;
@@ -7,9 +8,10 @@ use std::io::{self, ErrorKind};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use earcup::backup::{Backup, differences, latest};
+use earcup::backup::{Backup, differences, ensure, latest};
+use earcup::change::{Changed, set_ambient_level};
 use earcup::frame::{ACK, Decoder, Frame};
-use earcup::readout::{Bytes, Readout, Replies, read};
+use earcup::readout::{Bytes, Readout, Replies, identify, read};
 use earcup::session::{Link, Session};
 use earcup::settings::{Settings, rows};
 
@@ -20,6 +22,8 @@ const GETS: [u8; 17] = [
     0x00, 0x04, 0x06, 0x12, 0x22, 0x26, 0x46, 0x50, 0x56, 0x5a, 0x66, 0xd0, 0xd6, 0xe6, 0xf6, 0xfa,
     0x02,
 ];
+
+const NOISE_GET: [u8; 2] = [0x66, 0x17];
 
 #[derive(Default)]
 struct FakeHeadset {
@@ -34,8 +38,26 @@ struct FakeHeadset {
     lose: usize,
     /// Send something unasked before each reply, as when a button is pressed.
     chatty: bool,
+    /// What to do with a change; without this it fails the test.
+    changes: Option<OnChange>,
+    changed: Vec<Vec<u8>>,
     acks: usize,
     sent: usize,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum OnChange {
+    Make,
+    /// Make it, but don't announce it.
+    MakeSilently,
+    /// Acknowledge it and do nothing.
+    Ignore,
+    /// Make it, and switch the mode too, as if the button was pressed meanwhile.
+    MakeAndSwitchMode,
+    /// Lose it once.
+    LoseThenMake,
+    /// Lose this and everything after it.
+    GoSilent,
 }
 
 fn unhex(text: &str) -> Vec<u8> {
@@ -74,6 +96,29 @@ impl FakeHeadset {
         self.outbox.extend(Frame { kind, seq, payload }.encode());
     }
 
+    fn make(&mut self, change: &[u8]) {
+        self.changed.push(change.to_vec());
+        if self.changes == Some(OnChange::Ignore) {
+            return;
+        }
+        let i = self.replies.iter().position(|(_, q, _)| q == &NOISE_GET);
+        let i = i.unwrap();
+        let mut reply = change.to_vec();
+        reply[0] = 0x67;
+        // As measured: with noise cancelling on, the level stays, and that is announced.
+        if reply[4] == 0 {
+            reply[6] = self.replies[i].2[6];
+        }
+        if self.changes == Some(OnChange::MakeAndSwitchMode) {
+            reply[4] = 1 - reply[4];
+        }
+        self.replies[i].2 = reply.clone();
+        if self.changes != Some(OnChange::MakeSilently) {
+            reply[0] = 0x69;
+            self.say(0x0c, &reply);
+        }
+    }
+
     fn say(&mut self, kind: u8, payload: &[u8]) {
         self.post(kind, self.seq, payload);
         self.seq = 1 - self.seq;
@@ -89,7 +134,25 @@ impl Link for &mut FakeHeadset {
                 self.acks += 1;
                 continue;
             }
-            assert!(GETS.contains(&frame.payload[0]), "not a GET: {frame:02x?}");
+            let is_change = !GETS.contains(&frame.payload[0]);
+            if is_change {
+                assert!(self.changes.is_some(), "not a GET: {frame:02x?}");
+                assert!(
+                    frame.kind == 0x0c
+                        && matches!(
+                            frame.payload[..],
+                            [0x68, 0x17, 1, 0..=1, 0..=1, 0..=1, 1..=20]
+                        ),
+                    "not an agreed change: {frame:02x?}"
+                );
+                match self.changes {
+                    Some(OnChange::GoSilent) => self.lose = usize::MAX,
+                    Some(OnChange::LoseThenMake) => {
+                        (self.lose, self.changes) = (1, Some(OnChange::Make));
+                    }
+                    _ => {}
+                }
+            }
             if self.lose > 0 {
                 self.lose -= 1;
                 continue;
@@ -99,6 +162,10 @@ impl Link for &mut FakeHeadset {
             self.post(ACK, 1 - frame.seq, &[]);
             if self.chatty {
                 self.say(0x0c, &[0x69, 0x17, 1, 1, 1, 0, 3]);
+            }
+            if is_change {
+                self.make(&frame.payload);
+                continue;
             }
             let mut known = self.replies.iter();
             let found =
@@ -336,4 +403,130 @@ fn differences_name_the_setting() {
     let found = differences(&before.replies, &after.replies);
     let expected = ("  16000 Hz".to_owned(), "+6".to_owned(), "+5".to_owned());
     assert_eq!(found, [expected], "the battery level isn't a setting");
+}
+
+fn set_level(headset: &mut FakeHeadset, level: &str) -> anyhow::Result<Changed> {
+    let short = Duration::from_millis(20);
+    let mut session = Session::new(headset).with_waits(short, short);
+    let functions = identify(&mut session)?.functions;
+    set_ambient_level(&mut session, &functions, level.parse().unwrap())
+}
+
+/// In ambient sound mode at level 20, unlike the recording.
+fn changeable(on_change: OnChange) -> FakeHeadset {
+    let mut headset = FakeHeadset::new(XM5).with(&NOISE_GET, Some(&unhex("67 17 01 01 01 00 14")));
+    headset.changes = Some(on_change);
+    headset
+}
+
+#[test]
+fn changes_the_ambient_level_only() {
+    let before = read_from(&mut changeable(OnChange::Make)).unwrap();
+    for on_change in [OnChange::Make, OnChange::MakeSilently] {
+        for chatty in [false, true] {
+            let mut headset = changeable(on_change);
+            headset.chatty = chatty;
+            let changed = set_level(&mut headset, "12").unwrap();
+            assert_eq!(changed.before, unhex("67 17 01 01 01 00 14"));
+            assert_eq!(changed.after, unhex("67 17 01 01 01 00 0c"));
+            assert_eq!(headset.changed, [unhex("68 17 01 01 01 00 0c")]);
+            assert_eq!(headset.acks, headset.sent, "every message gets one ACK");
+
+            (headset.expected, headset.changes) = (0, None);
+            let after = read_from(&mut headset).unwrap();
+            let found = differences(&before.replies, &after.replies);
+            let [(label, _, now)] = &found[..] else {
+                panic!("{found:?}");
+            };
+            assert_eq!(
+                (&**label, &**now),
+                ("Noise control", "ambient sound (ambient level 12)")
+            );
+        }
+    }
+}
+
+#[test]
+fn a_lost_change_is_sent_again() {
+    let mut headset = changeable(OnChange::LoseThenMake);
+    let changed = set_level(&mut headset, "12").unwrap();
+    assert_eq!(changed.after.last(), Some(&12));
+    assert!(headset.changes == Some(OnChange::Make), "it was lost once");
+    assert_eq!(headset.changed.len(), 1);
+}
+
+#[test]
+fn nothing_is_sent_when_there_is_nothing_to_change() {
+    let changed = set_level(&mut FakeHeadset::new(XM5), "20").unwrap();
+    assert_eq!(changed.before, changed.after);
+}
+
+#[test]
+fn a_change_that_did_not_stick_is_an_error() {
+    for (on_change, has) in [
+        (OnChange::Ignore, "ambient sound (ambient level 20)"),
+        (
+            OnChange::MakeAndSwitchMode,
+            "noise cancelling (ambient level 12)",
+        ),
+    ] {
+        let error = set_level(&mut changeable(on_change), "12").unwrap_err();
+        let expected = format!(
+            "the headset didn't keep the change: asked for ambient sound (ambient level 12), \
+             but it has {has}"
+        );
+        assert_eq!(error.to_string(), expected);
+    }
+}
+
+#[test]
+fn an_unanswered_change_is_reported_as_unsure() {
+    let error = set_level(&mut changeable(OnChange::GoSilent), "12").unwrap_err();
+    let error = format!("{error:#}");
+    assert!(error.contains("may or may not have changed"), "{error}");
+    assert!(error.contains("doesn't respond"), "{error}");
+}
+
+/// The fake fails the test if any change is sent here.
+#[test]
+fn the_level_is_refused_outside_ambient_sound_mode() {
+    for (reply, mode) in [
+        ("67 17 01 01 00 00 14", "noise cancelling"),
+        ("67 17 01 00 01 00 14", "off"),
+    ] {
+        let mut headset = FakeHeadset::new(XM5).with(&NOISE_GET, Some(&unhex(reply)));
+        let error = set_level(&mut headset, "12").unwrap_err().to_string();
+        assert!(
+            error.contains("only be set in ambient sound mode"),
+            "{error}"
+        );
+        assert!(error.contains(mode), "{error}");
+    }
+}
+
+/// The fake fails the test if any change is sent here.
+#[test]
+fn no_change_from_an_unknown_state_or_to_another_message_type() {
+    let mut odd = FakeHeadset::new(XM5).with(&NOISE_GET, Some(&unhex("67 17 01 01 07 00 14")));
+    let error = set_level(&mut odd, "12").unwrap_err().to_string();
+    assert!(error.contains("67 17 01 01 07 00 14"), "{error}");
+
+    // The function list of a headset with the WH-1000XM6's message (6d) instead of 6b.
+    let recording = XM5.replace(" 6b 06 ", " 6d 06 ");
+    let error = set_level(&mut FakeHeadset::new(&recording), "12").unwrap_err();
+    assert!(error.to_string().contains("can't change"), "{error}");
+}
+
+#[test]
+fn a_change_makes_a_backup_only_if_there_is_none() {
+    let directory = TestDir::new("ensure");
+    let short = Duration::from_millis(20);
+    let ensure_backup = || {
+        let mut headset = FakeHeadset::new(XM5);
+        let mut session = Session::new(&mut headset).with_waits(short, short);
+        ensure(&mut session, &directory.0, "WH-1000XM5").unwrap()
+    };
+    let made = ensure_backup().expect("a first backup");
+    assert_eq!(latest(&directory.0, "WH-1000XM5").unwrap().0, made);
+    assert_eq!(ensure_backup(), None);
 }

@@ -1,5 +1,6 @@
-//! Every message earcup can send. A [`Query`] can only be made in this file, and making one
-//! from anything but a GET command doesn't compile, so earcup can't change a setting.
+//! Every question earcup can ask. A [`Query`] can only be made in this file, and making one
+//! from anything but a GET command doesn't compile, so reading can't change a setting. The
+//! messages that do are in `change.rs`.
 
 /// The two command sets of the protocol; the value is the frame type that carries it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,7 +48,7 @@ const fn is_get(table: Table, command: u8) -> bool {
 
 impl Query {
     const fn new(table: Table, command: u8, subject: u8) -> Self {
-        assert!(is_get(table, command), "earcup only sends GET commands");
+        assert!(is_get(table, command), "a query is a GET command");
         Self {
             table,
             bytes: [command, subject, 0],
@@ -125,6 +126,10 @@ impl Item {
     }
 }
 
+/// The noise control message of the WH-1000XM5, which `change.rs` can also send back.
+pub const NOISE_CONTROL: Item =
+    Item::setting("noise_control", &[0x6b], Query::new(Table::One, 0x66, 0x17));
+
 const ANY_PRESET_EQ: &[u8] = &[0x50, 0x52, 0x57];
 
 /// Everything earcup reads, with the function numbers that offer it. The mapping follows
@@ -135,7 +140,7 @@ pub const ITEMS: &[Item] = {
         Item::state("battery", &[0x20], Query::new(One, 0x22, 0x00)),
         Item::state("battery", &[0x28], Query::new(One, 0x22, 0x08)).unless(&[0x20]),
         Item::state("codec", &[0x12], Query::new(One, 0x12, 0x02)),
-        Item::setting("noise_control", &[0x6b], Query::new(One, 0x66, 0x17)),
+        NOISE_CONTROL,
         Item::setting("noise_control", &[0x6d], Query::new(One, 0x66, 0x19)).unless(&[0x6b]),
         Item::setting("noise_button", &[0x69], Query::new(One, 0x66, 0x30)),
         Item::setting("eq_capability", &[0x50], Query::in_english(One, 0x50, 0x00)),

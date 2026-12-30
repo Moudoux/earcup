@@ -1,4 +1,3 @@
-use std::fs;
 use std::io::{self, ErrorKind, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -10,16 +9,16 @@ use serde_json::json;
 
 use earcup::backup::{self, Backup};
 use earcup::bluetooth::{Address, Rfcomm, connected_devices, service_channel};
+use earcup::change::{self, AmbientLevel};
 use earcup::functions;
-use earcup::query::Table;
-use earcup::readout;
+use earcup::query::{NOISE_CONTROL, Table};
+use earcup::readout::{self, Bytes, Replies};
 use earcup::session::Session;
-use earcup::settings::{Settings, rows};
+use earcup::settings::{NoiseControl, Settings, rows};
 
-/// Read and back up the settings of Sony WH-1000XM headphones.
+/// Read, back up and change the settings of Sony WH-1000XM headphones.
 ///
-/// The headphones must be connected to this computer. earcup only reads: it has no way to
-/// change a setting.
+/// The headphones must be connected to this computer. Only `earcup set` changes anything.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
@@ -54,6 +53,20 @@ enum Command {
     Diff {
         /// Default: the newest backup of this model
         file: Option<PathBuf>,
+    },
+    /// Change a setting, and read it back to check
+    ///
+    /// Makes a backup first if there is none of this model.
+    #[command(subcommand)]
+    Set(Setting),
+}
+
+#[derive(Subcommand)]
+enum Setting {
+    /// How much of the surroundings you hear; only while in ambient sound mode
+    AmbientLevel {
+        /// 1 to 20
+        level: AmbientLevel,
     },
 }
 
@@ -111,16 +124,13 @@ fn run(cli: &Cli) -> Result<(String, ExitCode)> {
             }
         }
         Command::Backup { file } => {
-            let backup = Backup::new(&readout::read(&mut session)?, SystemTime::now())?;
-            let path = if let Some(file) = file {
-                file.clone()
+            let (path, backup) = if let Some(file) = file {
+                let backup = Backup::new(&readout::read(&mut session)?, SystemTime::now())?;
+                backup.save(file)?;
+                (file.clone(), backup)
             } else {
-                let directory = backup::directory()?;
-                fs::create_dir_all(&directory)
-                    .with_context(|| format!("can't create {}", directory.display()))?;
-                directory.join(backup.default_name())
+                backup::make(&mut session, &backup::directory()?)?
             };
-            backup.save(&path)?;
             if cli.json {
                 pretty(&json!({"file": path, "settings": backup.settings}))?
             } else {
@@ -160,8 +170,31 @@ fn run(cli: &Cli) -> Result<(String, ExitCode)> {
                 format!("Changed since {}\n\n{}", path.display(), table(&lines))
             }
         }
+        Command::Set(Setting::AmbientLevel { level }) => {
+            let headset = readout::identify(&mut session)?;
+            let directory = backup::directory()?;
+            if let Some(path) = backup::ensure(&mut session, &directory, &headset.model)? {
+                eprintln!("earcup: saved a backup to {} first", path.display());
+            }
+            let changed = change::set_ambient_level(&mut session, &headset.functions, *level)?;
+            let old = noise_control(changed.before)?.ambient_level;
+            let new = noise_control(changed.after)?.ambient_level;
+            if cli.json {
+                pretty(&json!({"setting": "ambient_level", "before": old, "now": new}))?
+            } else if old == new {
+                format!("Ambient level is already {new}\n")
+            } else {
+                format!("Ambient level  {old} -> {new}\n")
+            }
+        }
     };
     Ok((text, code))
+}
+
+fn noise_control(reply: Vec<u8>) -> Result<NoiseControl> {
+    let replies = Replies::from([(NOISE_CONTROL.key.to_owned(), Bytes(reply))]);
+    let decoded = Settings::decode(&replies).noise_control;
+    decoded.context("the headset sent noise control settings earcup doesn't understand")
 }
 
 fn connect(device: Option<Address>) -> Result<Rfcomm> {

@@ -5,11 +5,12 @@ someone's code), **measured** (seen on a WH-1000XM5, firmware 2.3.1, 2026-12-30)
 
 ## 1. Rules
 
-1. **No setting changes without being asked for.** Version 0.1 can't change any: `Query` has a private constructor that
-   only takes GET commands, checked at compile time, and the fake headset in the tests refuses everything else.
+1. **No setting changes without being asked for.** Reading can't change any: `Query` has a private constructor that only
+   takes GET commands, checked at compile time. Only `earcup set` sends a `Change`.
 2. **Never send the dangerous ones.** Factory reset is `f8 09 01`, the same command byte (`f8`) as Speak-to-Chat and
-   pause when removed. So when writing comes, messages are built per setting from a closed list. There is never a "send
-   these bytes" option. Firmware update commands (`30`-`3f`) are out for good.
+   pause when removed. So `Change` is built per setting from a closed list of command and subject (section 4), also
+   checked at compile time, and the fake headset in the tests refuses everything else. There is never a "send these
+   bytes" option. Factory reset and firmware update commands (`30`-`3f`) are out for good.
 3. **Go by what the headset says,** not by its model: the function list decides what is asked, and general settings are
    found by name.
 4. **Don't guess.** A value that isn't known is shown as bytes.
@@ -24,8 +25,9 @@ serde_json. One static binary (1.8 MB).
 |---|---|
 | `src/bluetooth.rs` | Kernel sockets: connected devices (HCI ioctl), the service's channel (SDP), the connection (RFCOMM). All the `unsafe` |
 | `src/frame.rs` | Framing, escaping, checksum |
-| `src/query.rs` | Every message that can be sent, and which function each needs |
-| `src/session.rs` | One question at a time, ACKs, sending again |
+| `src/query.rs` | Every question that can be asked, and which function each needs |
+| `src/change.rs` | Every message that changes a setting, and reading it back |
+| `src/session.rs` | One message at a time, ACKs, sending again |
 | `src/readout.rs` | Reads everything; keeps the raw replies |
 | `src/settings.rs` | What the replies mean, as a struct (JSON) and as lines |
 | `src/backup.rs` | Backup files, comparing |
@@ -54,7 +56,7 @@ table) the function list. No other handshake is needed (measured).
 |---|---|---|---|
 | Battery | `22 00` | `23 00 P C` | percent, 1 = charging |
 | Codec | `12 02` | `13 02 V` | `10` LDAC, `01` SBC, `02` AAC |
-| Noise control, XM5 | `66 17` | `67 17 X E M V L` | X changing, E on, M 0 NC / 1 ambient, V voice, L level 0-20 |
+| Noise control, XM5 | `66 17` | `67 17 X E M V L` | X 0 while a slider is dragged, 1 when done, E on, M 0 NC / 1 ambient, V voice, L level 1-20 |
 | Noise control, XM6 | `66 19` | same, then `A S` | A automatic, S sensitivity (sonyctl's capture; mos9527) |
 | Noise button | `66 30` | `67 30 V` | which modes it goes through |
 | Equaliser | `56 00` | `57 00 P N L...` | preset, count, levels from 0 |
@@ -74,19 +76,62 @@ Gadgetbridge always uses `d2` for the touch panel, which here would switch multi
 
 **Equaliser presets.** Only the levels of the active preset can be read; there is no question for the others (source).
 Presets on the XM5: Off, eight fixed ones (`10`-`17`), Manual (`a0`), Custom 1 and 2 (`a1`, `a2`).
+A backup holds the active preset only; that is enough (decided 2026-12-30).
 
-## 4. Steps
+## 4. Changes
+
+**The closed list** (agreed 2026-12-30). A message joins `is_allowed` in `src/change.rs` only when its step comes. Only
+the ambient level has been sent to a headset. Sources: mos9527 (`HeadphonesV2.cpp`), and Gadgetbridge
+(`SonyProtocolImplV2.java`, its GitHub copy of December 2024).
+
+| Setting | Message | Source | In the code |
+|---|---|---|---|
+| Ambient level | `68 17 01 E M V L`, the rest as read just before | both | yes |
+| Noise control mode, focus on voice | the same | both | |
+| Noise button | `68 30 V` | mos9527 | |
+| Equaliser preset | `58 00 P 00` | both | |
+| Equaliser levels, of Manual and Custom only | `58 00 P N L...` | both | |
+| DSEE | `e8 01 V` | both | |
+| Speak-to-Chat, its options | `f8 0c V 01`, `fc 0c S T` | both | |
+| Pause when removed | `f8 01 V` | both | |
+| Touch panel, multipoint | `d8 dN 00 V`, N found by name | both | |
+| Voice guidance (table 2) | `48 01 V` | both | |
+| Connection priority | `e8 00 V` | mos9527 | |
+| Auto power off | `28 05 V W` | W differs: mos9527 always 0, Gadgetbridge V for times, else 0 | |
+
+**Never:** factory reset, firmware, power off, pairing, playback. **Left out:** quick access (values unknown) and the voice
+assistant; a restore says that it skips them.
+
+**How a change is made.** Read the setting, send it back with one value changed, wait for the ACK and up to 2 s for the
+headset to announce it (command + 1, the same values), read again and compare every field. If it differs, that is an
+error with both states in it. The XM5 sends the ACK, then the announcement (`69 17`, the same values as sent), and the
+next read has the new value (measured, 20 to 5 and back in ambient sound mode). Nothing is sent if the value is already
+right, or if the reply read before has an unknown value in it. Sending again after a lost ACK is safe, because a message
+says what the setting is to be.
+
+**Backups.** A change makes a backup only if there is none of this model. One before every change would make each of them
+the newest, which is what `earcup diff` compares with. The old value is printed instead.
+
+**The ambient level** is 1 to 20: mos9527's `kAmbientLevelRange` and Gadgetbridge's slider. Only for function `6b` (the
+XM5's message); the XM6's (`6d`, `68 19`) waits for someone to try it.
+It can only be set in ambient sound mode. With noise cancelling on, the XM5 acknowledges the message, but announces and
+keeps the old level (measured, 20 to 19), so earcup refuses before sending anything.
+
+## 5. Steps
 
 1. **Reading and backups** (0.1). Done, except trying it on an XM6.
-2. **Changing settings.** Per setting: take a backup if there is none newer than the last change, send, wait for the
-   reply, read again, compare, and say so if it didn't stick. Start with one that is easy to hear and undo (the ambient
-   level). Then noise control, the equaliser, the switches, power off.
+2. **Changing settings**, as in section 4. The ambient level first, because it's easy to hear and undo (done on the
+   XM5 in ambient sound mode). Then noise control, the equaliser, the switches, auto power off.
 3. **Restore** from a backup: show the differences, ask, then write only those.
-4. **All equaliser presets in a backup:** switch to each preset, read, switch back. Needs writing, and is audible.
-5. **KDE.** Not designed. Likely a Plasma widget that runs `earcup --json`. A daemon only if it has to follow changes
+4. **KDE.** Not designed. Likely a Plasma widget that runs `earcup --json`. A daemon only if it has to follow changes
    live (the headset does send notifications while connected).
 
-## 5. Open questions
+## 6. Open questions
+
+- Whether the ambient level can be changed while noise control is off (unknown; refused for now).
+- Whether the level reported with noise cancelling on is the one ambient sound will have (unknown: both were 20). A restore
+  needs to know: it may have to switch to ambient sound, set the level and switch back.
+- Whether switching multipoint needs an answer to an alert from the headset (mos9527 listens for one).
 
 - How two apps get along: what happens when Sony's app is connected at the same time (unknown).
 - `f8 0c` for Speak-to-Chat: Gadgetbridge sends `f8 0c V 01`, mos9527 the same (1 = no preview).

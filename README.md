@@ -27,7 +27,7 @@ Noise control, equaliser, battery and the rest, without the phone app.
 earcup asks the headphones for their settings over Bluetooth and prints them. It can save them to a file and tell you
 later what changed.
 
-**It only reads for now.** There is no code in it that can change a setting. Changing them is the next step.
+It can also change the ambient sound level. The other settings are read-only for now; changing them comes one at a time.
 
 ```console
 $ earcup
@@ -65,6 +65,7 @@ Pair and connect the headphones as usual, then:
 | `earcup` or `earcup status` | Shows the settings, the battery level and the codec |
 | `earcup backup [FILE]` | Saves the settings to a new file |
 | `earcup diff [FILE]` | Compares the settings with a backup, by default the newest |
+| `earcup set ambient-level LEVEL` | Changes the ambient sound level (1 to 20) and reads it back. Only while the headphones are in ambient sound mode |
 | `earcup features` | Lists the functions the headphones say they have |
 
 | Option | What it does |
@@ -120,8 +121,11 @@ Anywhere else, `cargo build --release` makes one static binary in `target/x86_64
   Sony's settings service, and on which RFCOMM channel.
 - **Asking.** Messages are a command, a subject and a value, in a small frame with a checksum. Each one is acknowledged,
   and sent again if it got lost. The whole read-out takes under a second and doesn't interrupt the music.
-- **Only asking.** A message can only be made in [src/query.rs](src/query.rs), and making one from a command that isn't
-  on the list of questions doesn't compile.
+- **Asking can't change anything.** Questions are only made in [src/query.rs](src/query.rs), and making one from a command
+  that isn't on the list of questions doesn't compile.
+- **Changing.** The messages that change a setting are a short closed list in [src/change.rs](src/change.rs). Anything
+  else, such as a factory reset or a firmware update, doesn't compile either. earcup makes a backup first if there is
+  none, reads the setting again after the change, and says so if it didn't stick.
 
 The protocol notes and the design are in [docs/PLAN.md](docs/PLAN.md).
 
@@ -129,7 +133,7 @@ The protocol notes and the design are in [docs/PLAN.md](docs/PLAN.md).
 
 Uses [just](https://github.com/casey/just). `just check` runs what CI runs: rustfmt, clippy, the tests and `cargo audit`.
 The tests need no headphones: they talk to a fake one that gives the recorded answers of a real WH-1000XM5 and fails the
-test if it's sent anything but a question.
+test if it's sent anything but a question or a listed change.
 
 ## Credits
 

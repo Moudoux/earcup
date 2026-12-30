@@ -1,6 +1,6 @@
 # earcup
 
-A Rust CLI that reads and backs up the settings of Sony WH-1000XM headphones over Bluetooth. Public repo, MIT.
+A Rust CLI that reads, backs up and changes the settings of Sony WH-1000XM headphones over Bluetooth. Public repo, MIT.
 `docs/PLAN.md` is the design source of truth, with the protocol: read it before changing anything about messages, and
 update it when a decision changes.
 
@@ -13,10 +13,11 @@ update it when a decision changes.
 
 ## Invariants (never break these)
 
-- **earcup 0.1 only reads.** Messages are made in `src/query.rs` only, from GET commands only. The user decides when
-  writing starts.
+- **Two closed lists.** Questions are made in `src/query.rs` only, from GET commands only. Changes are made in
+  `src/change.rs` only, from the list in PLAN.md section 4. The user agrees to every addition.
+- **Read back every change** and compare it. One that didn't stick is an error.
 - **No raw-bytes command, ever.** Factory reset (`f8 09 01`) shares its command byte with ordinary settings, and firmware
-  updates are a few bytes away. Writing gets a closed list of messages.
+  updates are a few bytes away.
 - **Never guess a value or layout.** Take it from a source or a measurement and note which in PLAN.md. Unknown values are
   shown as bytes.
 - **Match general settings by name,** not number: they differ between models.

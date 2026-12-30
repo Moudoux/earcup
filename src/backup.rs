@@ -11,7 +11,8 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::query::ITEMS;
-use crate::readout::{Functions, Readout, Replies};
+use crate::readout::{Functions, Readout, Replies, read};
+use crate::session::{Link, Session};
 use crate::settings::{Settings, rows};
 
 const FORMAT: u32 = 1;
@@ -103,8 +104,35 @@ pub fn directory() -> Result<PathBuf> {
     Ok(state.join("earcup/backups"))
 }
 
+/// Reads the headset and saves a dated file in `directory`.
+pub fn make<L: Link>(session: &mut Session<L>, directory: &Path) -> Result<(PathBuf, Backup)> {
+    let backup = Backup::new(&read(session)?, SystemTime::now())?;
+    fs::create_dir_all(directory)
+        .with_context(|| format!("can't create {}", directory.display()))?;
+    let path = directory.join(backup.default_name());
+    backup.save(&path)?;
+    Ok((path, backup))
+}
+
+/// Before a change: makes a backup if `directory` has none of this model. Returns the new file.
+pub fn ensure<L: Link>(
+    session: &mut Session<L>,
+    directory: &Path,
+    model: &str,
+) -> Result<Option<PathBuf>> {
+    if newest(directory, model)?.is_some() {
+        return Ok(None);
+    }
+    Ok(Some(make(session, directory)?.0))
+}
+
 /// The newest backup of this model in `directory`.
 pub fn latest(directory: &Path, model: &str) -> Result<(PathBuf, Backup)> {
+    newest(directory, model)?
+        .with_context(|| format!("no backup of a {model} yet; make one with `earcup backup`"))
+}
+
+fn newest(directory: &Path, model: &str) -> Result<Option<(PathBuf, Backup)>> {
     let mut newest: Option<(PathBuf, Backup)> = None;
     for entry in fs::read_dir(directory).into_iter().flatten() {
         let path = entry?.path();
@@ -119,7 +147,7 @@ pub fn latest(directory: &Path, model: &str) -> Result<(PathBuf, Backup)> {
             newest = Some((path, backup));
         }
     }
-    newest.with_context(|| format!("no backup of a {model} yet; make one with `earcup backup`"))
+    Ok(newest)
 }
 
 /// The lines that differ: label, value in `old`, value in `new`.
