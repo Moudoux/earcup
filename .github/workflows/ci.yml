@@ -1,0 +1,54 @@
+# Lint, tests, audit, and a release build that must be static.
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Installs what rust-toolchain.toml pins.
+      - name: Toolchain
+        run: rustup toolchain install
+
+      - name: Cargo.toml and the PKGBUILD agree on the version
+        run: |
+          cargo_ver=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          pkgver=$(sed -n 's/^pkgver=//p' dist/arch/PKGBUILD)
+          if [ "$pkgver" != "$cargo_ver" ]; then
+            echo "Cargo.toml has $cargo_ver but the PKGBUILD has $pkgver" >&2
+            exit 1
+          fi
+
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+
+      - name: Static release build
+        run: |
+          cargo build --release --locked
+          headers=$(readelf -lW target/x86_64-unknown-linux-gnu/release/earcup)
+          if grep -q INTERP <<<"$headers"; then
+            echo "earcup is dynamically linked" >&2
+            exit 1
+          fi
+
+  audit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --version 0.23.0 --locked
+      - run: cargo audit -D warnings

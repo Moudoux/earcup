@@ -1,0 +1,145 @@
+<div align="center">
+
+<img src="dist/earcup.svg" width="180" alt="earcup: headphones with one sound running through both ear cups">
+
+# earcup
+
+**Your Sony headphones' settings, from the Linux command line.**
+
+Noise control, equaliser, battery and the rest, without the phone app.
+
+![Linux](https://img.shields.io/badge/Linux-BlueZ-0c7f8f?style=for-the-badge&logo=linux&logoColor=white)
+![Sony WH-1000XM5](https://img.shields.io/badge/Sony-WH--1000XM5-14969f?style=for-the-badge&logo=sony&logoColor=white)
+![Rust](https://img.shields.io/badge/Rust-2024-1d7fc4?style=for-the-badge&logo=rust&logoColor=white)
+[![MIT licence](https://img.shields.io/badge/licence-MIT-1d5fc4?style=for-the-badge)](LICENSE)
+
+[Usage](#usage) •
+[Headphones](#headphones) •
+[Backups](#backups) •
+[Installing](#installing) •
+[How it works](#how-it-works) •
+[Design](docs/PLAN.md)
+
+</div>
+
+---
+
+earcup asks the headphones for their settings over Bluetooth and prints them. It can save them to a file and tell you
+later what changed.
+
+**It only reads for now.** There is no code in it that can change a setting. Changing them is the next step.
+
+```console
+$ earcup
+WH-1000XM5 (firmware 2.3.1)
+
+Battery              73%
+Codec                LDAC
+Noise control        noise cancelling (ambient level 20)
+Noise button         noise cancelling, ambient sound
+Equaliser            Manual
+  Clear Bass         +10
+  400 Hz             +10
+  1000 Hz            +7
+  2500 Hz            0
+  6300 Hz            +3
+  16000 Hz           +6
+DSEE                 on
+Connection priority  sound quality
+Speak-to-Chat        off
+  Options            sensitivity auto, timeout standard
+Touch panel          on
+Multipoint           on
+Pause when removed   on
+Auto power off       when taken off
+Voice assistant      the phone's own
+Voice guidance       on
+```
+
+## Usage
+
+Pair and connect the headphones as usual, then:
+
+| Command | What it does |
+|---|---|
+| `earcup` or `earcup status` | Shows the settings, the battery level and the codec |
+| `earcup backup [FILE]` | Saves the settings to a new file |
+| `earcup diff [FILE]` | Compares the settings with a backup, by default the newest |
+| `earcup features` | Lists the functions the headphones say they have |
+
+| Option | What it does |
+|---|---|
+| `--json` | Prints JSON, for scripts and widgets |
+| `--device ADDRESS` | Picks one, when several headphones are connected |
+| `--trace` | Prints every message to and from the headphones on stderr |
+
+It needs no root, no daemon and no configuration. `earcup diff` exits with 0 if nothing changed and 1 if something did;
+errors exit with 2.
+
+## Headphones
+
+| Model | |
+|---|---|
+| WH-1000XM5 | Works (tested with firmware 2.3.1) |
+| WH-1000XM6 | Should mostly work, but nobody has tried it |
+| WH-1000XM4 and older | Don't work: they speak an older protocol |
+
+earcup goes by the functions the headphones say they have, not by their model, so other recent Sony headphones may work
+too. Values it doesn't understand are shown as bytes. If you try another model, the output of
+`earcup features` and `earcup --trace` is what's needed to support it.
+
+## Backups
+
+`earcup backup` writes a JSON file to `~/.local/state/earcup/backups`, or wherever you say. It holds the settings in
+readable form, and the headphones' own replies, which are what a restore will need. It never replaces a file, and it
+makes no backup at all if the headphones leave a question unanswered.
+
+What a backup doesn't have:
+
+- **The equaliser presets you aren't using.** The headphones only tell the levels of the preset that is on. To save
+  Custom 1 and Custom 2 as well, switch to each in Sony's app and run `earcup backup` again.
+- Function settings earcup doesn't read yet, such as the list of paired devices.
+
+There is no restore yet.
+
+## Installing
+
+On Arch Linux, build the package from [dist/arch/PKGBUILD](dist/arch/PKGBUILD):
+
+```sh
+git clone https://github.com/Moudoux/earcup
+cd earcup/dist/arch
+makepkg -si
+```
+
+Anywhere else, `cargo build --release` makes one static binary in `target/x86_64-unknown-linux-gnu/release/`.
+
+## How it works
+
+- **Finding the headphones.** The kernel lists the connected Bluetooth devices. earcup asks each one whether it offers
+  Sony's settings service, and on which RFCOMM channel.
+- **Asking.** Messages are a command, a subject and a value, in a small frame with a checksum. Each one is acknowledged,
+  and sent again if it got lost. The whole read-out takes under a second and doesn't interrupt the music.
+- **Only asking.** A message can only be made in [src/query.rs](src/query.rs), and making one from a command that isn't
+  on the list of questions doesn't compile.
+
+The protocol notes and the design are in [docs/PLAN.md](docs/PLAN.md).
+
+## Development
+
+Uses [just](https://github.com/casey/just). `just check` runs what CI runs: rustfmt, clippy, the tests and `cargo audit`.
+The tests need no headphones: they talk to a fake one that gives the recorded answers of a real WH-1000XM5 and fails the
+test if it's sent anything but a question.
+
+## Credits
+
+The protocol was worked out by others. earcup's knowledge of it comes from
+[SonyHeadphonesClient](https://github.com/mos9527/SonyHeadphonesClient) by mos9527, Amr Satrio and contributors, a full
+graphical client for many platforms, and from the WH-1000XM6 notes of [sonyctl](https://github.com/sevsev9/sonyctl) by
+Severin Mairinger. Their licences are in [THIRD-PARTY.md](THIRD-PARTY.md).
+
+## Licence
+
+MIT, see [LICENSE](LICENSE).
+
+earcup is a personal project. It isn't affiliated with or endorsed by Sony.

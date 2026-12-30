@@ -1,0 +1,53 @@
+# Local package for earcup. Build from this directory with `makepkg -f`.
+#
+# This lives in dist/arch/ rather than the project root because makepkg uses a src/
+# directory next to the PKGBUILD as its build area: in the root, that would be the
+# project's own src/.
+
+pkgname=earcup
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Read and back up the settings of Sony WH-1000XM headphones"
+arch=(x86_64)
+url="https://github.com/Moudoux/earcup"
+license=(MIT)
+# The binary is static and talks to the kernel's Bluetooth sockets. bluez pairs and connects.
+depends=(bluez)
+makedepends=(cargo)
+checkdepends=(binutils)
+options=(!lto !debug)
+
+_root="$startdir/../.."
+_target=x86_64-unknown-linux-gnu
+
+prepare() {
+  cd "$_root"
+  cargo fetch --locked --target "$_target"
+}
+
+build() {
+  cd "$_root"
+  export CARGO_TARGET_DIR="$srcdir/target"
+  # makepkg exports RUSTFLAGS, which replaces .cargo/config.toml's rustflags.
+  export RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+crt-static"
+  cargo build --frozen --release
+}
+
+check() {
+  cd "$_root"
+  export CARGO_TARGET_DIR="$srcdir/target"
+  export RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+crt-static"
+  cargo test --frozen
+  local headers
+  headers=$(readelf -lW "$srcdir/target/$_target/release/earcup")
+  if grep -q INTERP <<<"$headers"; then
+    echo "earcup is dynamically linked" >&2
+    return 1
+  fi
+}
+
+package() {
+  install -Dm755 "$srcdir/target/$_target/release/earcup" "$pkgdir/usr/bin/earcup"
+  install -Dm644 "$_root/README.md" "$pkgdir/usr/share/doc/earcup/README.md"
+  install -Dm644 -t "$pkgdir/usr/share/licenses/earcup/" "$_root/LICENSE" "$_root/THIRD-PARTY.md"
+}

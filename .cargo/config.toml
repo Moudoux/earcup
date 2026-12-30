@@ -1,0 +1,7 @@
+# A static binary (static glibc). Setting build.target means the rustflags apply only to the
+# target, not to proc macros, which can't be built with crt-static.
+[build]
+target = "x86_64-unknown-linux-gnu"
+
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "target-feature=+crt-static"]

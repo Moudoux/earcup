@@ -1,0 +1,23 @@
+[package]
+name = "earcup"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Read and back up the settings of Sony WH-1000XM headphones from Linux"
+license = "MIT"
+repository = "https://github.com/Moudoux/earcup"
+readme = "README.md"
+publish = false
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+libc = "0.2.192"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+
+[profile.release]
+lto = true
+strip = true
+codegen-units = 1
+panic = "abort"

@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <title>earcup</title>
+  <!-- Headphones seen from the front, with one sound running through both ear cups. -->
+  <defs>
+    <linearGradient id="tile" x1="80" y1="16" x2="432" y2="496" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#123c4a"/>
+      <stop offset="1" stop-color="#07131f"/>
+    </linearGradient>
+    <linearGradient id="band" x1="120" y1="96" x2="392" y2="300" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#e9fbf6"/>
+      <stop offset="1" stop-color="#8fb9c4"/>
+    </linearGradient>
+    <linearGradient id="cup" x1="80" y1="232" x2="432" y2="424" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#0c7f8f"/>
+      <stop offset="1" stop-color="#1d5fc4"/>
+    </linearGradient>
+    <linearGradient id="wave1" x1="80" y1="0" x2="432" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#14b8a6"/>
+      <stop offset="1" stop-color="#38a3f5"/>
+    </linearGradient>
+    <linearGradient id="wave2" x1="80" y1="0" x2="432" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#7cf5c8"/>
+      <stop offset="1" stop-color="#b8ecff"/>
+    </linearGradient>
+    <clipPath id="cups">
+      <rect x="84" y="236" width="112" height="184" rx="52"/>
+      <rect x="316" y="236" width="112" height="184" rx="52"/>
+    </clipPath>
+  </defs>
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#tile)"/>
+  <rect x="18" y="18" width="476" height="476" rx="110" fill="none" stroke="#fff" stroke-opacity=".1" stroke-width="4"/>
+  <path d="M124 262V224a132 132 0 0 1 264 0V262" fill="none" stroke="url(#band)" stroke-width="28" stroke-linecap="round"/>
+  <g clip-path="url(#cups)">
+    <rect x="76" y="228" width="360" height="200" fill="url(#cup)"/>
+    <path d="M76 330C104 280 138 276 168 306S232 372 268 344S322 262 366 286S414 336 436 312V428H76Z" fill="url(#wave1)"/>
+    <path d="M76 382C108 336 140 340 172 364S240 412 280 388S338 326 372 350S416 392 436 372V428H76Z" fill="url(#wave2)"/>
+  </g>
+</svg>
