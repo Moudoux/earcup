@@ -27,8 +27,9 @@ Noise control, equaliser, battery and the rest, without the phone app.
 earcup asks the headphones for their settings over Bluetooth and prints them. It can save them to a file and tell you
 later what changed.
 
-It can also change the noise control: the mode, the ambient sound level, focus on voice and what the button does. The
-other settings are read-only for now; changing them comes one at a time.
+It can also change the noise control (the mode, the ambient sound level, focus on voice and what the button does) and the
+equaliser (the preset, and the levels of Manual and Custom). The other settings are read-only for now; changing them
+comes one at a time.
 
 ```console
 $ earcup
@@ -70,6 +71,8 @@ Pair and connect the headphones as usual, then:
 | `earcup set ambient-level LEVEL` | Changes the ambient sound level, 1 to 20. Only in ambient sound mode |
 | `earcup set noise-button MODE MODE [MODE]` | Picks the modes the headphones' button goes through, such as `cancelling ambient` |
 | `earcup set focus-on-voice on\|off` | Lets voices through more. Only in ambient sound mode |
+| `earcup set equaliser PRESET` | Chooses a preset, such as `bright`, `bass-boost`, `manual` or `off` |
+| `earcup set equaliser-levels BAND=LEVEL...` | Changes levels, such as `400=3 clear-bass=-2`. Only while Manual or a Custom preset is on |
 | `earcup features` | Lists the functions the headphones say they have |
 
 | Option | What it does |
@@ -102,7 +105,8 @@ makes no backup at all if the headphones leave a question unanswered.
 What a backup doesn't have:
 
 - **The equaliser presets you aren't using.** The headphones only tell the levels of the preset that is on. To save
-  Custom 1 and Custom 2 as well, switch to each in Sony's app and run `earcup backup` again.
+  Custom 1 as well, switch to it with `earcup set equaliser custom-1` and run `earcup backup custom-1.json`, then the same
+  for Custom 2. Name the file: in the usual folder it would become the newest backup, which `earcup diff` compares with.
 - Function settings earcup doesn't read yet, such as the list of paired devices.
 
 There is no restore yet.

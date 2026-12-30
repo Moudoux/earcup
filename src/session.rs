@@ -101,7 +101,7 @@ impl<L: Link> Session<L> {
 
     /// Sends a change. It is taken once the headset acknowledged it, but only reading the
     /// setting again tells whether it was made. The WH-1000XM5 announces it right after the
-    /// ACK, so this waits for that, or until the time is up.
+    /// ACK (but not the levels of the equaliser), so this waits for that, or until the time is up.
     pub fn change(&mut self, change: &Change) -> Result<()> {
         let request = Frame {
             kind: change.table() as u8,

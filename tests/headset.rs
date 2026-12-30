@@ -2,18 +2,20 @@
 //! real framing, and fails the test when it gets anything but a known GET or, if the test
 //! allows changes, one of the changes agreed in `docs/PLAN.md`.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use earcup::backup::{Backup, differences, ensure, latest};
-use earcup::change::{Changed, NoiseSetting, set_noise_button, set_noise_control};
+use earcup::change::{
+    Changed, NoiseSetting, set_levels, set_noise_button, set_noise_control, set_preset,
+};
 use earcup::frame::{ACK, Decoder, Frame};
 use earcup::readout::{Bytes, Readout, Replies, identify, read};
 use earcup::session::{Link, Session};
-use earcup::settings::{NoiseButton, NoiseControl, NoiseMode, Settings, rows};
+use earcup::settings::{Equalizer, NoiseButton, NoiseControl, NoiseMode, Preset, Settings, rows};
 
 const XM5: &str = include_str!("data/wh-1000xm5-2.3.1.txt");
 
@@ -24,6 +26,7 @@ const GETS: [u8; 17] = [
 ];
 
 const NOISE_GET: [u8; 2] = [0x66, 0x17];
+const EQ_GET: [u8; 2] = [0x56, 0x00];
 
 #[derive(Default)]
 struct FakeHeadset {
@@ -41,6 +44,8 @@ struct FakeHeadset {
     /// What to do with a change; without this it fails the test.
     changes: Option<OnChange>,
     changed: Vec<Vec<u8>>,
+    /// The count and levels of the equaliser presets that were active before.
+    levels: BTreeMap<u8, Vec<u8>>,
     acks: usize,
     sent: usize,
 }
@@ -101,10 +106,25 @@ impl FakeHeadset {
         if self.changes == Some(OnChange::Ignore) {
             return;
         }
-        let get = [0x66, change[1]];
+        // A setting is asked for with the command two below the one that changes it.
+        let get = [change[0] - 2, change[1]];
         let i = self.replies.iter().position(|(_, q, _)| q == &get).unwrap();
         let mut reply = change.to_vec();
-        reply[0] = 0x67;
+        reply[0] = change[0] - 1;
+        if get == EQ_GET && reply[3] > 0 {
+            assert_eq!(reply[2], self.replies[i].2[2], "levels of another preset");
+        } else if get == EQ_GET {
+            // As measured: it fills in the levels, and remembers those of Manual. Those of
+            // Bright are real, those of the others made up.
+            let old = &self.replies[i].2;
+            self.levels.insert(old[2], old[3..].to_vec());
+            let first = match reply[2] {
+                0x10 => vec![6, 9, 10, 15, 17, 17, 19],
+                _ => vec![6, 10, 10, 10, 10, 10, 10],
+            };
+            let levels = self.levels.get(&reply[2]).cloned().unwrap_or(first);
+            reply.splice(3.., levels);
+        }
         if get == NOISE_GET {
             // As measured: with noise cancelling on, the level stays, and that is announced.
             if self.replies[i].2[4] == 0 && reply[4] == 0 {
@@ -115,8 +135,10 @@ impl FakeHeadset {
             }
         }
         self.replies[i].2 = reply.clone();
-        if self.changes != Some(OnChange::MakeSilently) {
-            reply[0] = 0x69;
+        // As measured: levels of the equaliser aren't announced, all else is.
+        let is_levels = get == EQ_GET && change[3] > 0;
+        if self.changes != Some(OnChange::MakeSilently) && !is_levels {
+            reply[0] = change[0] + 1;
             self.say(0x0c, &reply);
         }
     }
@@ -143,7 +165,21 @@ impl Link for &mut FakeHeadset {
                     frame.kind == 0x0c
                         && matches!(
                             frame.payload[..],
-                            [0x68, 0x17, 1, 0..=1, 0..=1, 0..=1, 0..=20] | [0x68, 0x30, 1..=4]
+                            [0x68, 0x17, 1, 0..=1, 0..=1, 0..=1, 0..=20]
+                                | [0x68, 0x30, 1..=4]
+                                | [0x58, 0x00, 0x00 | 0x10..=0x17 | 0xa0..=0xa2, 0]
+                                | [
+                                    0x58,
+                                    0x00,
+                                    0xa0..=0xa2,
+                                    6,
+                                    0..=20,
+                                    0..=20,
+                                    0..=20,
+                                    0..=20,
+                                    0..=20,
+                                    0..=20
+                                ]
                         ),
                     "not an agreed change: {frame:02x?}"
                 );
@@ -311,7 +347,7 @@ fn equalizer_with_ten_bands() {
     ]);
     let eq = Settings::decode(&replies).equalizer.unwrap();
     assert_eq!(
-        (&*eq.preset, eq.clear_bass, eq.bands.len()),
+        (&*eq.preset.to_string(), eq.clear_bass, eq.bands.len()),
         ("Custom 1", None, 10)
     );
     assert_eq!(
@@ -640,4 +676,189 @@ fn the_noise_button_takes_two_or_three_different_modes() {
     ] {
         assert_eq!(NoiseButton::from_modes(modes), None, "{modes:?}");
     }
+}
+
+fn choose(headset: &mut FakeHeadset, preset: &str) -> anyhow::Result<Changed<Preset>> {
+    headset.expected = 0;
+    let short = Duration::from_millis(20);
+    let mut session = Session::new(headset).with_waits(short, short);
+    let functions = identify(&mut session)?.functions;
+    set_preset(&mut session, &functions, preset)
+}
+
+#[test]
+fn chooses_an_equaliser_preset_and_goes_back() {
+    let before = read_from(&mut FakeHeadset::new(XM5)).unwrap();
+    for on_change in [OnChange::Make, OnChange::MakeSilently] {
+        for chatty in [false, true] {
+            let mut headset = FakeHeadset::new(XM5);
+            (headset.changes, headset.chatty) = (Some(on_change), chatty);
+            for (name, sent, from, to) in [
+                ("bright", "58 00 10 00", "Manual", "Bright"),
+                ("bass-boost", "58 00 16 00", "Bright", "Bass Boost"),
+                ("Custom 1", "58 00 a1 00", "Bass Boost", "Custom 1"),
+                ("OFF", "58 00 00 00", "Custom 1", "Off"),
+                ("manual", "58 00 a0 00", "Off", "Manual"),
+            ] {
+                let changed = choose(&mut headset, name).unwrap();
+                assert_eq!(headset.changed.pop().unwrap(), unhex(sent), "{name}");
+                assert!(headset.changed.is_empty(), "one message");
+                assert_eq!(changed.before.to_string(), from);
+                assert_eq!(changed.after.to_string(), to);
+            }
+            assert_eq!(headset.acks, headset.sent, "every message gets one ACK");
+            headset.expected = 0;
+            let after = read_from(&mut headset).unwrap();
+            assert_eq!(differences(&before.replies, &after.replies), []);
+        }
+    }
+}
+
+/// The fake fails the test if any change is sent here.
+#[test]
+fn no_preset_is_sent_without_need_or_knowledge() {
+    let changed = choose(&mut FakeHeadset::new(XM5), "manual").unwrap();
+    assert_eq!(changed.before, changed.after);
+
+    // Heavy is a preset, but not one of this headset.
+    for name in ["heavy", "loud", "", "a0"] {
+        let error = choose(&mut FakeHeadset::new(XM5), name).unwrap_err();
+        let expected = format!(
+            "nothing changed: the headset has no preset \"{name}\". It has Off, Bright, Excited, \
+             Mellow, Relaxed, Vocal, Treble Boost, Bass Boost, Speech, Manual, Custom 1, Custom 2"
+        );
+        assert_eq!(error.to_string(), expected);
+    }
+
+    for (query, reply) in [
+        (&[0x56, 0][..], "57 00 ff 06 14 14 11 0a 0d 10"),
+        (&[0x56, 0], "57 00 a0 06 14 14"),
+        (&[0x50, 0, 1], "51 00 06 15 0c 00 00 10 00"),
+        (&[0x50, 0, 1], "51 00 06 15 01 10 00 11"),
+    ] {
+        let mut odd = FakeHeadset::new(XM5).with(query, Some(&unhex(reply)));
+        let error = choose(&mut odd, "bright").unwrap_err().to_string();
+        assert!(error.contains("nothing changed"), "{error}");
+        assert!(error.contains(reply), "{error}");
+    }
+
+    let recording = XM5.replace(" 50 0a ", " 15 0a ");
+    let error = choose(&mut FakeHeadset::new(&recording), "bright").unwrap_err();
+    assert!(error.to_string().contains("can't change"), "{error}");
+}
+
+#[test]
+fn a_preset_that_did_not_stick_is_an_error() {
+    let mut headset = FakeHeadset::new(XM5);
+    headset.changes = Some(OnChange::Ignore);
+    let error = choose(&mut headset, "bright").unwrap_err().to_string();
+    let expected = "the headset didn't keep the change: asked for Bright, but it has Manual";
+    assert_eq!(error, expected);
+}
+
+fn level(headset: &mut FakeHeadset, levels: &[&str]) -> anyhow::Result<Changed<Equalizer>> {
+    headset.expected = 0;
+    let short = Duration::from_millis(20);
+    let mut session = Session::new(headset).with_waits(short, short);
+    let functions = identify(&mut session)?.functions;
+    let levels: Vec<_> = levels.iter().map(|text| text.parse().unwrap()).collect();
+    set_levels(&mut session, &functions, &levels)
+}
+
+#[test]
+fn changes_one_level_and_puts_all_back() {
+    let before = read_from(&mut FakeHeadset::new(XM5)).unwrap();
+    for on_change in [OnChange::Make, OnChange::MakeSilently] {
+        for chatty in [false, true] {
+            let mut headset = FakeHeadset::new(XM5);
+            (headset.changes, headset.chatty) = (Some(on_change), chatty);
+            level(&mut headset, &["400=9"]).unwrap();
+            assert_eq!(headset.changed, [unhex("58 00 a0 06 14 13 11 0a 0d 10")]);
+            assert_eq!(headset.acks, headset.sent, "every message gets one ACK");
+
+            headset.expected = 0;
+            let after = read_from(&mut headset).unwrap();
+            let expected = ("  400 Hz".to_owned(), "+10".to_owned(), "+9".to_owned());
+            assert_eq!(differences(&before.replies, &after.replies), [expected]);
+
+            // Even if all were lost, one message brings them back.
+            let flat = [
+                "clear-bass=0",
+                "400=0",
+                "1000=0",
+                "2500=0",
+                "6300=0",
+                "16000=0",
+            ];
+            level(&mut headset, &flat).unwrap();
+            assert_eq!(headset.changed[1], unhex("58 00 a0 06 0a 0a 0a 0a 0a 0a"));
+            let own = [
+                "16000=6",
+                "6300=3",
+                "2500=0",
+                "1000=7",
+                "400=10",
+                "clear-bass=10",
+            ];
+            level(&mut headset, &own).unwrap();
+            assert_eq!(headset.changed[2], unhex("58 00 a0 06 14 14 11 0a 0d 10"));
+            headset.expected = 0;
+            let after = read_from(&mut headset).unwrap();
+            assert_eq!(differences(&before.replies, &after.replies), []);
+        }
+    }
+}
+
+/// The fake fails the test if any change is sent here.
+#[test]
+fn no_levels_are_sent_without_need_or_knowledge() {
+    let changed = level(&mut FakeHeadset::new(XM5), &["400=10", "2500=0"]).unwrap();
+    assert_eq!(changed.before, changed.after);
+
+    for (levels, expected) in [
+        (&["400=11"][..], "400 Hz is from -10 to 10"),
+        (&["clear-bass=-11"], "Clear Bass is from -10 to 10"),
+        (&["400=32767"], "from -10 to 10"),
+        (&["400=1", "400=2"], "400 Hz is given twice"),
+        (
+            &["500=1"],
+            "no band 500 Hz. It has Clear Bass, 400 Hz, 1000 Hz, 2500 Hz, 6300 Hz, 16000 Hz",
+        ),
+    ] {
+        let error = level(&mut FakeHeadset::new(XM5), levels).unwrap_err();
+        let error = error.to_string();
+        assert!(error.starts_with("nothing changed: "), "{error}");
+        assert!(error.contains(expected), "{error}");
+    }
+
+    for (query, reply) in [
+        // A fixed preset, a level that is too high, levels cut off.
+        (&[0x56, 0][..], "57 00 10 06 14 14 11 0a 0d 10"),
+        (&[0x56, 0], "57 00 a0 06 15 14 11 0a 0d 10"),
+        (&[0x56, 0], "57 00 a0 06 14 14 11 0a 0d"),
+        // No middle step, a band too few, an unknown unit.
+        (&[0x50, 0, 1], "51 00 06 14 00"),
+        (&[0x5a, 0], "5b 00 04 01 01 90 01 03 e8 01 09 c4 01 18 9c"),
+        (
+            &[0x5a, 0],
+            "5b 00 06 10 00 01 07 01 90 01 03 e8 01 09 c4 01 18 9c 01 3e 80",
+        ),
+    ] {
+        let mut odd = FakeHeadset::new(XM5).with(query, Some(&unhex(reply)));
+        let error = level(&mut odd, &["400=1"]).unwrap_err().to_string();
+        assert!(error.starts_with("nothing changed: "), "{error}");
+    }
+}
+
+#[test]
+fn levels_that_did_not_stick_are_an_error() {
+    let mut headset = FakeHeadset::new(XM5);
+    headset.changes = Some(OnChange::Ignore);
+    let error = level(&mut headset, &["400=9"]).unwrap_err().to_string();
+    assert!(error.contains("didn't keep the change"), "{error}");
+    assert!(error.contains("400 Hz +9"), "{error}");
+    assert!(
+        error.contains("it has Manual (Clear Bass +10, 400 Hz +10"),
+        "{error}"
+    );
 }

@@ -10,12 +10,12 @@ use serde_json::json;
 
 use earcup::backup::{self, Backup};
 use earcup::bluetooth::{Address, Rfcomm, connected_devices, service_channel};
-use earcup::change::{self, AmbientLevel, Changed, NoiseSetting};
+use earcup::change::{self, AmbientLevel, BandLevel, Changed, NoiseSetting};
 use earcup::functions;
 use earcup::query::Table;
 use earcup::readout;
 use earcup::session::Session;
-use earcup::settings::{NoiseButton, NoiseMode, Settings, rows};
+use earcup::settings::{Equalizer, NoiseButton, NoiseMode, Settings, rows, signed};
 
 /// Read, back up and change the settings of Sony WH-1000XM headphones.
 ///
@@ -77,6 +77,21 @@ enum Setting {
     NoiseButton {
         #[arg(num_args = 2..=3, required = true)]
         modes: Vec<Mode>,
+    },
+    /// Choose an equaliser preset
+    #[command(alias = "equalizer")]
+    Equaliser {
+        /// Its name, such as `bright`, `bass-boost`, `manual` or `off`. A wrong one lists those
+        /// the headset has
+        preset: String,
+    },
+    /// Change levels of the equaliser; only while Manual or a Custom preset is active
+    #[command(alias = "equalizer-levels")]
+    EqualiserLevels {
+        /// A band and its level, such as `400=3` or `clear-bass=-2`. The other bands stay as
+        /// they are
+        #[arg(required = true, value_name = "BAND=LEVEL")]
+        levels: Vec<BandLevel>,
     },
 }
 
@@ -240,21 +255,49 @@ fn run(cli: &Cli) -> Result<(String, ExitCode)> {
                         values(change::set_noise_button(&mut session, functions, button)?)?,
                     )
                 }
+                Setting::Equaliser { preset } => (
+                    "equalizer.preset",
+                    "Equaliser",
+                    values(change::set_preset(&mut session, functions, preset)?)?,
+                ),
+                Setting::EqualiserLevels { levels } => {
+                    let changed = change::set_levels(&mut session, functions, levels)?;
+                    if !cli.json {
+                        return Ok((level_lines(levels, &changed), code));
+                    }
+                    ("equalizer", "Equaliser", values(changed)?)
+                }
             };
             let (old, new) = (changed.before, changed.after);
             if cli.json {
                 pretty(&json!({"setting": key, "before": old, "now": new}))?
             } else {
-                let (old, new) = (plain(&old), plain(&new));
-                if old == new {
-                    format!("{label} is already {new}\n")
-                } else {
-                    format!("{label}  {old} -> {new}\n")
-                }
+                change_line(label, &plain(&old), &plain(&new))
             }
         }
     };
     Ok((text, code))
+}
+
+fn change_line(label: &str, old: &str, new: &str) -> String {
+    if old == new {
+        format!("{label} is already {new}\n")
+    } else {
+        format!("{label}  {old} -> {new}\n")
+    }
+}
+
+/// A line for each band that was asked for.
+fn level_lines(levels: &[BandLevel], changed: &Changed<Equalizer>) -> String {
+    let line = |BandLevel { band, .. }: &BandLevel| {
+        let level = |eq: &Equalizer| eq.level(*band).map_or_else(|| "-".to_owned(), signed);
+        change_line(
+            &band.to_string(),
+            &level(&changed.before),
+            &level(&changed.after),
+        )
+    };
+    levels.iter().map(line).collect()
 }
 
 fn values<T: Serialize>(changed: Changed<T>) -> Result<Changed<serde_json::Value>> {

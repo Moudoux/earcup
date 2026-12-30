@@ -85,6 +85,7 @@ pub const FUNCTIONS_ONE: Query = Query::new(Table::One, 0x06, 0x00);
 pub const FUNCTIONS_TWO: Query = Query::new(Table::Two, 0x06, 0x00);
 
 /// Something to read once the headset said which functions it has.
+#[derive(Clone, Copy)]
 pub struct Item {
     /// Its name in backups.
     pub key: &'static str,
@@ -136,6 +137,37 @@ pub const NOISE_BUTTON: Item =
 
 const ANY_PRESET_EQ: &[u8] = &[0x50, 0x52, 0x57];
 
+/// The equaliser: the active preset and its levels. The other presets' can't be asked for.
+pub const EQ: Item = Item::setting("eq", ANY_PRESET_EQ, Query::new(Table::One, 0x56, 0x00));
+
+/// Which frequency each band is.
+pub const EQ_BANDS: Item = Item::setting(
+    "eq_bands",
+    ANY_PRESET_EQ,
+    Query::new(Table::One, 0x5a, 0x00),
+);
+
+/// How many bands and steps the equaliser has, and its presets: a query for each variant.
+pub const EQ_CAPABILITY: [Item; 3] = [
+    Item::setting(
+        "eq_capability",
+        &[0x50],
+        Query::in_english(Table::One, 0x50, 0x00),
+    ),
+    Item::setting(
+        "eq_capability",
+        &[0x52],
+        Query::in_english(Table::One, 0x50, 0x02),
+    )
+    .unless(&[0x50]),
+    Item::setting(
+        "eq_capability",
+        &[0x57],
+        Query::in_english(Table::One, 0x50, 0x04),
+    )
+    .unless(&[0x50, 0x52]),
+];
+
 /// Everything earcup reads, with the function numbers that offer it. The mapping follows
 /// `HeadphonesV2.cpp` in <https://github.com/mos9527/SonyHeadphonesClient>.
 pub const ITEMS: &[Item] = {
@@ -147,12 +179,11 @@ pub const ITEMS: &[Item] = {
         NOISE_CONTROL,
         Item::setting("noise_control", &[0x6d], Query::new(One, 0x66, 0x19)).unless(&[0x6b]),
         NOISE_BUTTON,
-        Item::setting("eq_capability", &[0x50], Query::in_english(One, 0x50, 0x00)),
-        Item::setting("eq_capability", &[0x52], Query::in_english(One, 0x50, 0x02)).unless(&[0x50]),
-        Item::setting("eq_capability", &[0x57], Query::in_english(One, 0x50, 0x04))
-            .unless(&[0x50, 0x52]),
-        Item::setting("eq_bands", ANY_PRESET_EQ, Query::new(One, 0x5a, 0x00)),
-        Item::setting("eq", ANY_PRESET_EQ, Query::new(One, 0x56, 0x00)),
+        EQ_CAPABILITY[0],
+        EQ_CAPABILITY[1],
+        EQ_CAPABILITY[2],
+        EQ_BANDS,
+        EQ,
         Item::setting("dsee", &[0xe2], Query::new(One, 0xe6, 0x01)),
         Item::setting("connection_priority", &[0xe3], Query::new(One, 0xe6, 0x02)),
         Item::setting("connection_priority", &[0xe1], Query::new(One, 0xe6, 0x00)).unless(&[0xe3]),

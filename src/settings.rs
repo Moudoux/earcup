@@ -3,7 +3,7 @@
 
 use std::fmt::{self, Display};
 
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 
 use crate::query::ITEMS;
 use crate::readout::{Replies, to_hex};
@@ -139,15 +139,15 @@ impl Display for NoiseControl {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Equalizer {
-    pub preset: String,
+    pub preset: Preset,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub clear_bass: Option<i16>,
     pub bands: Vec<Band>,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Band {
     pub hz: u16,
     pub level: i16,
@@ -186,8 +186,9 @@ impl Settings {
             codec: value("codec").and_then(codec),
             noise_control: get("noise_control").and_then(noise_control),
             noise_button: value("noise_button").and_then(noise_button),
-            equalizer: get("eq")
-                .and_then(|eq| equalizer(eq, get("eq_capability"), get("eq_bands"))),
+            equalizer: get("eq_capability")
+                .and_then(|capability| EqLayout::new(capability, get("eq_bands")?))
+                .and_then(|layout| layout.decode(get("eq")?)),
             dsee: value("dsee").and_then(on_is_one),
             connection_priority: value("connection_priority").and_then(connection_priority),
             speak_to_chat: value("speak_to_chat").and_then(on_is_zero).map(|on| {
@@ -259,73 +260,233 @@ pub(crate) fn noise_button(byte: u8) -> Option<NoiseButton> {
     })
 }
 
-/// The equaliser reply is `57 00 <preset> <count> <step>...`. A step counts from the lowest
-/// setting; the capability reply (`51 <type> <bands> <steps> ...`) says how many there are, so
-/// the middle one is 0. The band reply (`5b 00 <count>`, then `<unit> <u16>` each) has the
-/// frequencies; unit 10 is Clear Bass, which has none.
-fn equalizer(reply: &[u8], capability: Option<&[u8]>, bands: Option<&[u8]>) -> Option<Equalizer> {
-    let count = usize::from(*reply.get(3)?);
-    let levels = reply.get(4..4 + count)?;
-    let preset = preset(*reply.get(2)?);
-    let steps = capability.filter(|c| c.get(2).copied().map(usize::from) == Some(count))?;
-    let middle = i16::from(steps.get(3)?.checked_sub(1)? / 2);
-    let info = bands?.get(3..)?;
-
-    let mut equalizer = Equalizer {
-        preset,
-        clear_bass: None,
-        bands: Vec::new(),
-    };
-    // A headset that lists only the real bands has one value more, which is Clear Bass first.
-    let mut levels = levels.iter().map(|step| i16::from(*step) - middle);
-    if info.len() / 3 + 1 == count {
-        equalizer.clear_bass = levels.next();
-    } else if info.len() / 3 != count {
-        return None;
-    }
-    for (band, level) in info.as_chunks::<3>().0.iter().zip(levels) {
-        let number = u16::from_be_bytes([band[1], band[2]]);
-        match band[0] {
-            0x01 => equalizer.bands.push(Band { hz: number, level }),
-            0x02 => equalizer.bands.push(Band {
-                hz: number.checked_mul(1000)?,
-                level,
-            }),
-            0x10 => equalizer.clear_bass = Some(level),
-            _ => return None,
-        }
-    }
-    Some(equalizer)
+/// One slider of the equaliser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EqBand {
+    ClearBass,
+    Hz(u16),
 }
 
-fn preset(id: u8) -> String {
-    let name = match id {
-        0x00 => "Off",
-        0x01 => "Rock",
-        0x02 => "Pop",
-        0x03 => "Jazz",
-        0x04 => "Dance",
-        0x05 => "EDM",
-        0x06 => "R&B/Hip-Hop",
-        0x07 => "Acoustic",
-        0x10 => "Bright",
-        0x11 => "Excited",
-        0x12 => "Mellow",
-        0x13 => "Relaxed",
-        0x14 => "Vocal",
-        0x15 => "Treble Boost",
-        0x16 => "Bass Boost",
-        0x17 => "Speech",
-        0x20 => "Gaming",
-        0x30 => "Heavy",
-        0x31 => "Clear",
-        0x32 => "Hard",
-        0x33 => "Soft",
-        0xa0 => "Manual",
-        0xa1..=0xa5 => return format!("Custom {}", id - 0xa0),
-        _ => return format!("Unknown ({id:02x})"),
+impl Display for EqBand {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Self::ClearBass => f.write_str("Clear Bass"),
+            Self::Hz(hz) => write!(f, "{hz} Hz"),
+        }
+    }
+}
+
+/// A level as people write it: `+3`, `0`, `-3`.
+pub fn signed(level: i16) -> String {
+    if level == 0 {
+        "0".to_owned()
+    } else {
+        format!("{level:+}")
+    }
+}
+
+impl Equalizer {
+    pub fn level(&self, band: EqBand) -> Option<i16> {
+        match band {
+            EqBand::ClearBass => self.clear_bass,
+            EqBand::Hz(hz) => self.bands.iter().find(|b| b.hz == hz).map(|b| b.level),
+        }
+    }
+
+    pub(crate) fn level_mut(&mut self, band: EqBand) -> Option<&mut i16> {
+        match band {
+            EqBand::ClearBass => self.clear_bass.as_mut(),
+            EqBand::Hz(hz) => {
+                let mut bands = self.bands.iter_mut();
+                bands.find(|b| b.hz == hz).map(|b| &mut b.level)
+            }
+        }
+    }
+}
+
+impl Display for Equalizer {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let bass = self.clear_bass.map(|level| (EqBand::ClearBass, level));
+        let bands = self.bands.iter().map(|b| (EqBand::Hz(b.hz), b.level));
+        let levels = bass.into_iter().chain(bands);
+        let levels: Vec<_> = levels
+            .map(|(band, level)| format!("{band} {}", signed(level)))
+            .collect();
+        write!(f, "{} ({})", self.preset, levels.join(", "))
+    }
+}
+
+/// Which slider each value of the equaliser reply is, and how many steps they have.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EqLayout {
+    pub(crate) bands: Vec<EqBand>,
+    steps: u8,
+}
+
+impl EqLayout {
+    /// The capability reply is `51 <type> <bands> <steps> ...`. The band reply (`5b 00 <count>`,
+    /// then `<unit> <u16>` each) has the frequencies; unit 10 is Clear Bass, which has none.
+    pub(crate) fn new(capability: &[u8], bands: &[u8]) -> Option<Self> {
+        let [0x51, _, count, steps, ..] = *capability else {
+            return None;
+        };
+        let [0x5b, _, listed, ref info @ ..] = *bands else {
+            return None;
+        };
+        let (info, rest) = info.as_chunks::<3>();
+        let complete = rest.is_empty() && info.len() == usize::from(listed);
+        // The middle step is level 0, so there has to be one.
+        if !complete || steps % 2 == 0 {
+            return None;
+        }
+        let mut bands = Vec::new();
+        // A headset that lists only the real bands has one value more, which is Clear Bass first.
+        if info.len() + 1 == usize::from(count) {
+            bands.push(EqBand::ClearBass);
+        }
+        for [unit, high, low] in info {
+            let number = u16::from_be_bytes([*high, *low]);
+            let band = match unit {
+                0x01 => EqBand::Hz(number),
+                0x02 => EqBand::Hz(number.checked_mul(1000)?),
+                0x10 => EqBand::ClearBass,
+                _ => return None,
+            };
+            if bands.contains(&band) {
+                return None;
+            }
+            bands.push(band);
+        }
+        (bands.len() == usize::from(count)).then_some(Self { bands, steps })
+    }
+
+    /// The highest level; the lowest is as far below 0.
+    pub(crate) fn highest(&self) -> i16 {
+        i16::from(self.steps / 2)
+    }
+
+    /// The equaliser reply is `57 00 <preset> <count> <step>...`. A step counts from the lowest
+    /// level.
+    pub(crate) fn decode(&self, reply: &[u8]) -> Option<Equalizer> {
+        let [0x57, 0x00, preset, count, ref steps @ ..] = *reply else {
+            return None;
+        };
+        let complete = steps.len() == usize::from(count) && steps.len() == self.bands.len();
+        if !complete || steps.iter().any(|step| *step >= self.steps) {
+            return None;
+        }
+        let mut equalizer = Equalizer {
+            preset: Preset(preset),
+            clear_bass: None,
+            bands: Vec::new(),
+        };
+        for (band, step) in self.bands.iter().zip(steps) {
+            let level = i16::from(*step) - self.highest();
+            match *band {
+                EqBand::ClearBass => equalizer.clear_bass = Some(level),
+                EqBand::Hz(hz) => equalizer.bands.push(Band { hz, level }),
+            }
+        }
+        Some(equalizer)
+    }
+
+    /// The other way around: the steps, in the headset's order. `None` if a level is missing or
+    /// out of range.
+    pub(crate) fn encode(&self, equalizer: &Equalizer) -> Option<Vec<u8>> {
+        let step = |band: &EqBand| {
+            let step = equalizer.level(*band)?.checked_add(self.highest())?;
+            u8::try_from(step).ok().filter(|step| *step < self.steps)
+        };
+        self.bands.iter().map(step).collect()
+    }
+}
+
+/// A preset of the equaliser, by the number the headset uses for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Preset(pub(crate) u8);
+
+impl Preset {
+    /// `None` for a number that isn't in the sources.
+    pub const fn name(self) -> Option<&'static str> {
+        Some(match self.0 {
+            0x00 => "Off",
+            0x01 => "Rock",
+            0x02 => "Pop",
+            0x03 => "Jazz",
+            0x04 => "Dance",
+            0x05 => "EDM",
+            0x06 => "R&B/Hip-Hop",
+            0x07 => "Acoustic",
+            0x10 => "Bright",
+            0x11 => "Excited",
+            0x12 => "Mellow",
+            0x13 => "Relaxed",
+            0x14 => "Vocal",
+            0x15 => "Treble Boost",
+            0x16 => "Bass Boost",
+            0x17 => "Speech",
+            0x20 => "Gaming",
+            0x30 => "Heavy",
+            0x31 => "Clear",
+            0x32 => "Hard",
+            0x33 => "Soft",
+            0xa0 => "Manual",
+            0xa1 => "Custom 1",
+            0xa2 => "Custom 2",
+            0xa3 => "Custom 3",
+            0xa4 => "Custom 4",
+            0xa5 => "Custom 5",
+            _ => return None,
+        })
+    }
+
+    /// Whether its levels can be set: Manual and Custom. Those of the others are Sony's.
+    pub const fn takes_levels(self) -> bool {
+        matches!(self.0, 0xa0..=0xa5)
+    }
+
+    /// Whether `text` is its name, give or take capitals, spaces and punctuation, so that
+    /// `bass-boost` is Bass Boost.
+    pub fn is_called(self, text: &str) -> bool {
+        let plain = |text: &str| {
+            let letters = text.chars().filter(char::is_ascii_alphanumeric);
+            letters.collect::<String>().to_ascii_lowercase()
+        };
+        self.name().is_some_and(|name| plain(name) == plain(text))
+    }
+}
+
+impl Display for Preset {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self.name() {
+            Some(name) => f.write_str(name),
+            None => write!(f, "Unknown ({:02x})", self.0),
+        }
+    }
+}
+
+impl Serialize for Preset {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+/// The presets the headset has, if all of the reply makes sense: `51 <type> <bands> <steps>
+/// <count>`, then a number, a length and a name (empty on the WH-1000XM5) each.
+pub(crate) fn presets(capability: &[u8]) -> Option<Vec<Preset>> {
+    let [0x51, _, _, _, count, rest @ ..] = capability else {
+        return None;
     };
-    name.to_owned()
+    let mut rest = rest;
+    let mut presets = Vec::new();
+    for _ in 0..*count {
+        let [id, length, after @ ..] = rest else {
+            return None;
+        };
+        presets.push(Preset(*id));
+        rest = after.get(usize::from(*length)..)?;
+    }
+    rest.is_empty().then_some(presets)
 }
 
 fn connection_priority(byte: u8) -> Option<&'static str> {
@@ -438,17 +599,10 @@ pub fn rows(replies: &Replies) -> Vec<(String, String)> {
         settings.noise_button.map(|b| b.to_string()),
     );
     if let Some(eq) = &settings.equalizer {
-        add("eq", "Equaliser", Some(eq.preset.clone()));
-        let level = |level: i16| {
-            if level == 0 {
-                "0".to_owned()
-            } else {
-                format!("{level:+}")
-            }
-        };
-        add("eq", "  Clear Bass", eq.clear_bass.map(level));
+        add("eq", "Equaliser", Some(eq.preset.to_string()));
+        add("eq", "  Clear Bass", eq.clear_bass.map(signed));
         for band in &eq.bands {
-            add("eq", &format!("  {} Hz", band.hz), Some(level(band.level)));
+            add("eq", &format!("  {} Hz", band.hz), Some(signed(band.level)));
         }
     }
     add("dsee", "DSEE", settings.dsee.map(on));

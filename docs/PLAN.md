@@ -77,6 +77,7 @@ Gadgetbridge always uses `d2` for the touch panel, which here would switch multi
 **Equaliser presets.** Only the levels of the active preset can be read; there is no question for the others (source).
 Presets on the XM5: Off, eight fixed ones (`10`-`17`), Manual (`a0`), Custom 1 and 2 (`a1`, `a2`).
 A backup holds the active preset only; that is enough (decided 2026-12-30).
+Sony's app shows the same preset, five bands and Clear Bass for Manual as earcup reads (measured, 2.3.1).
 
 ## 4. Changes
 
@@ -89,8 +90,8 @@ marked yes have been sent to an XM5 and stuck. Sources: mos9527 (`HeadphonesV2.c
 | Ambient level | `68 17 01 E M V L`, the rest as read just before | both | yes |
 | Noise control mode, focus on voice | the same; off is E 0 and M 0 | both | yes |
 | Noise button | `68 30 V`, V 1 to 4 | mos9527; the values in both | yes |
-| Equaliser preset | `58 00 P 00` | both | |
-| Equaliser levels, of Manual and Custom only | `58 00 P N L...` | both | |
+| Equaliser preset | `58 00 P 00` | both | yes |
+| Equaliser levels, of Manual and Custom only | `58 00 P N L...` | both | yes |
 | DSEE | `e8 01 V` | both | |
 | Speak-to-Chat, its options | `f8 0c V 01`, `fc 0c S T` | both | |
 | Pause when removed | `f8 01 V` | both | |
@@ -125,38 +126,43 @@ another level while noise cancelling is on has to switch to ambient sound, set t
 **The noise button** (measured on the XM5 with values 1 and 2; 3 and 4 are from source). With all three modes, a press goes
 from noise cancelling to ambient sound, then off, then back.
 
-**The equaliser** (next, nothing sent yet). The headset only tells the levels of the active preset, so the levels in Custom
-1 and 2 can be lost without anyone having seen them. `58 00 P 00` chooses a preset without sending levels; that it leaves
-the stored ones alone is an assumption. In this order, each step agreed before it is sent:
+**The equaliser** (measured on the XM5 with one band of Manual and with Bright, both and back). The headset only tells the
+levels of the active preset. Custom 1 and 2 aren't in use and their levels needn't be kept (decided 2026-12-30).
 
-1. Test the assumption on Manual (`a0`), whose levels are in the backup: choose a fixed preset such as Bright
-   (`58 00 10 00`), then Manual again (`58 00 a0 00`), and compare with the backup. If the levels changed, stop: presets
-   can then only be chosen together with their levels.
-2. If they survived, choose Custom 1 and Custom 2 the same way, and save each with `earcup backup FILE`. Not in the
-   backup directory, where they would become the newest backup, which `earcup diff` compares with.
-3. Only then allow levels (`58 00 P N L...`), starting with one band of Manual. All bands go together, so send back what
-   was read just before with one changed. N and the highest level come from the capability reply (XM5: 6, and 0 to 20,
-   Clear Bass first). Only Manual and Custom take levels, only for the active preset, and only a preset the capability
-   reply lists can be chosen.
+- **Levels,** `58 00 P N L...`: `earcup set equaliser-levels BAND=LEVEL...`. All bands go together, so earcup sends back
+  what was read just before with the wanted ones changed. N, the highest level and the order come from the capability and
+  band replies (XM5: 6, and 0 to 20, Clear Bass first). Only Manual and Custom take levels, and only while active: a
+  WF-LC900 that is sent levels with a fixed preset goes to Manual instead (source: mos9527,
+  `docs/device-support/WF-LC900.md`). The XM5 acknowledges levels but doesn't announce them (measured, twice), so this
+  takes the full 2 s before the setting is read again.
+- **Choosing a preset,** `58 00 P 00`: `earcup set equaliser PRESET`. It leaves the stored levels alone: after Bright and
+  back, Manual was the same as in the backup (measured). The XM5 announces it as `59 00 P N L...`, with the levels of that
+  preset instead of the 0 that was sent, and reads back the same (measured; a WF-LC900 does too, in mos9527's
+  `tests/WF-LC900-2.0.3-equalizer`). So this announcement is recognised by the preset's number only.
+- **By name,** from the presets the capability reply lists. That matters: a WH-1000XM6 acknowledges the numbers of the
+  XM5's presets and ignores them (source: mos9527, pull request 48). Reading back catches that too.
 
-The value of every preset, and whether the headset announces a change (`59 00`), are to be checked on the way.
+Bright is Clear Bass -1, then 0, +5, +7, +7, +9 (measured). The levels of the other fixed presets, and choosing them or
+Custom, haven't been tried; their numbers are from both sources.
 
 ## 5. Steps
 
 1. **Reading and backups** (0.1). Done, except trying it on an XM6.
 2. **Changing settings**, as in section 4. Done on the XM5: the noise control mode, ambient level, focus on
-   voice and noise button. Then the equaliser, the switches, auto power off.
+   voice, noise button and equaliser. Then the switches, auto power off.
 3. **Restore** from a backup: show the differences, ask, then write only those.
 4. **KDE.** Not designed. Likely a Plasma widget that runs `earcup --json`. A daemon only if it has to follow changes
    live (the headset does send notifications while connected).
 
 ## 6. Open questions
 
+- Firmware 2.5.1 is out; everything measured here is from 2.3.1. After an update: compare with the backup, record the
+  replies again, and try each change again.
 - Whether the ambient level can be changed while noise control is off (unknown; refused for now).
 - Whether switching multipoint needs an answer to an alert from the headset (mos9527 listens for one).
 - How two apps get along: what happens when Sony's app is connected at the same time (unknown).
 - `f8 0c` for Speak-to-Chat: Gadgetbridge sends `f8 0c V 01`, mos9527 the same (1 = no preview).
-- Whether choosing a preset with zero levels (`58 00 P 00`) leaves its stored levels alone (source says so by usage;
-  unmeasured).
+- Whether the levels can be read right after the ACK, without waiting 2 s for an announcement that doesn't come (not
+  tried).
 - Quick access (`f7 0d 02 A B`) is double and triple tap, but the values aren't known.
 - XM6: `e7` (connection mode with LE Audio), listening modes, head gestures and the call settings aren't read yet.

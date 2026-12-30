@@ -7,16 +7,19 @@ use std::str::FromStr;
 
 use anyhow::{Context, Result, bail};
 
-use crate::query::{Item, NOISE_BUTTON, NOISE_CONTROL, Table};
+use crate::query::{EQ, EQ_BANDS, EQ_CAPABILITY, Item, NOISE_BUTTON, NOISE_CONTROL, Table};
 use crate::readout::{Functions, to_hex};
 use crate::session::{Link, Session};
-use crate::settings::{self, NoiseButton, NoiseControl, NoiseMode};
+use crate::settings::{
+    self, EqBand, EqLayout, Equalizer, NoiseButton, NoiseControl, NoiseMode, Preset,
+};
 
 /// The list, as command and subject in table 1. `docs/PLAN.md` has the ones agreed for later.
 const fn is_allowed(command: u8, subject: u8) -> bool {
     matches!(
         (command, subject),
-        (0x68, 0x17) // noise control
+        (0x58, 0x00) // equaliser
+            | (0x68, 0x17) // noise control
             | (0x68, 0x30) // noise button
     )
 }
@@ -65,6 +68,20 @@ impl Change {
         }])
     }
 
+    /// Chooses a preset, with 0 levels. Never add levels for a fixed preset: a WF-LC900 then
+    /// goes to Manual instead (`docs/PLAN.md`).
+    fn preset(wanted: Preset) -> Self {
+        Self::new::<0x58, 0x00>(&[wanted.0, 0])
+    }
+
+    /// Sets all levels of the active preset. `None` unless it is Manual or Custom.
+    fn levels(preset: Preset, steps: &[u8]) -> Option<Self> {
+        let count = u8::try_from(steps.len()).ok().filter(|count| *count > 0)?;
+        let values = [&[preset.0, count], steps].concat();
+        let made = Self::new::<0x58, 0x00>(&values);
+        preset.takes_levels().then_some(made)
+    }
+
     pub const fn table(&self) -> Table {
         Table::One
     }
@@ -75,9 +92,12 @@ impl Change {
 
     /// Whether the headset announces this very change: the command plus one, the same values.
     pub fn is_announced_by(&self, kind: u8, message: &[u8]) -> bool {
-        kind == self.table() as u8
-            && message.first() == Some(&(self.bytes[0] + 1))
-            && message[1..] == self.bytes[1..]
+        let is_same = match self.bytes[..] {
+            // Asked for with 0 levels, announced with the levels it has.
+            [0x58, 0x00, preset, 0] => message.starts_with(&[0x59, 0x00, preset]),
+            _ => message.first() == Some(&(self.bytes[0] + 1)) && message[1..] == self.bytes[1..],
+        };
+        kind == self.table() as u8 && is_same
     }
 }
 
@@ -93,6 +113,34 @@ impl FromStr for AmbientLevel {
             Ok(level @ 1..=20) => Ok(Self(level)),
             _ => Err("the level is a number from 1 to 20"),
         }
+    }
+}
+
+/// A level for one band of the equaliser, written as `400=3` or `clear-bass=-2`. Which bands
+/// and levels there are is up to the headset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BandLevel {
+    pub band: EqBand,
+    pub level: i16,
+}
+
+impl FromStr for BandLevel {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let (band, level) = text
+            .split_once('=')
+            .ok_or("write a band and its level, such as 400=3 or clear-bass=-2")?;
+        let band = if band.eq_ignore_ascii_case("clear-bass") {
+            EqBand::ClearBass
+        } else {
+            let hz = band
+                .parse()
+                .map_err(|_| "the band is clear-bass or its frequency in Hz")?;
+            EqBand::Hz(hz)
+        };
+        let level = level.parse().map_err(|_| "the level is a whole number")?;
+        Ok(Self { band, level })
     }
 }
 
@@ -188,14 +236,100 @@ pub fn set_noise_button<L: Link>(
     )
 }
 
-type Decode<T> = fn(&[u8]) -> Option<T>;
+/// Chooses one of the headset's equaliser presets by name, and reads it back.
+///
+/// Only the preset is compared: the headset tells the levels of a preset only once it's active.
+pub fn set_preset<L: Link>(
+    session: &mut Session<L>,
+    functions: &Functions,
+    name: &str,
+) -> Result<Changed<Preset>> {
+    let before = current(session, functions, &EQ, decode_preset)?;
+
+    let presets = current(
+        session,
+        functions,
+        eq_capability(functions)?,
+        settings::presets,
+    )?;
+    let wanted = presets.iter().find(|preset| preset.is_called(name));
+    let wanted = *wanted.with_context(|| {
+        let names: Vec<_> = presets.iter().filter_map(|preset| preset.name()).collect();
+        let names = names.join(", ");
+        format!("nothing changed: the headset has no preset \"{name}\". It has {names}")
+    })?;
+    if wanted == before {
+        let after = before;
+        return Ok(Changed { before, after });
+    }
+    let change = Change::preset(wanted);
+    make(session, &EQ, decode_preset, &change, before, wanted)
+}
+
+/// Changes levels of the active equaliser preset, leaves the others alone, and reads them back.
+///
+/// Only of Manual and Custom. The headset takes the levels only all together.
+pub fn set_levels<L: Link>(
+    session: &mut Session<L>,
+    functions: &Functions,
+    levels: &[BandLevel],
+) -> Result<Changed<Equalizer>> {
+    let whole = |reply: &[u8]| Some(reply.to_vec());
+    let capability = current(session, functions, eq_capability(functions)?, whole)?;
+    let bands = current(session, functions, &EQ_BANDS, whole)?;
+    let layout = EqLayout::new(&capability, &bands).with_context(|| {
+        let (capability, bands) = (to_hex(&capability), to_hex(&bands));
+        format!("nothing changed: earcup can't work with the eq replies {capability} and {bands}")
+    })?;
+    let decode = |reply: &[u8]| layout.decode(reply);
+    let before = current(session, functions, &EQ, decode)?;
+    if !before.preset.takes_levels() {
+        bail!(
+            "nothing changed: the levels of {} are fixed. `earcup set equaliser manual` switches \
+             to a preset with levels of your own",
+            before.preset
+        );
+    }
+
+    let mut wanted = before.clone();
+    let highest = layout.highest();
+    for (i, BandLevel { band, level }) in levels.iter().enumerate() {
+        if levels[..i].iter().any(|earlier| earlier.band == *band) {
+            bail!("nothing changed: {band} is given twice");
+        }
+        let current = wanted.level_mut(*band).with_context(|| {
+            let names: Vec<_> = layout.bands.iter().map(EqBand::to_string).collect();
+            let names = names.join(", ");
+            format!("nothing changed: the headset has no band {band}. It has {names}")
+        })?;
+        if !(-highest..=highest).contains(level) {
+            bail!("nothing changed: the level of {band} is from -{highest} to {highest}");
+        }
+        *current = *level;
+    }
+    if wanted == before {
+        let after = wanted;
+        return Ok(Changed { before, after });
+    }
+    let steps = layout.encode(&wanted);
+    let change = steps.and_then(|steps| Change::levels(wanted.preset, &steps));
+    let change = change.context("nothing changed: earcup can't write these levels")?;
+    make(session, &EQ, decode, &change, before, wanted)
+}
+
+fn eq_capability(functions: &Functions) -> Result<&'static Item> {
+    let one = functions.of(Table::One);
+    let mut variants = EQ_CAPABILITY.iter();
+    let found = variants.find(|item| item.applies(one));
+    found.context("earcup can't change the eq of this headset yet")
+}
 
 /// Reads a setting before a change. Fails if earcup doesn't know all of the reply.
 fn current<L: Link, T>(
     session: &mut Session<L>,
     functions: &Functions,
     item: &Item,
-    decode: Decode<T>,
+    decode: impl Fn(&[u8]) -> Option<T>,
 ) -> Result<T> {
     let name = item.key.replace('_', " ");
     if !item.applies(functions.of(item.query.table())) {
@@ -213,7 +347,7 @@ fn current<L: Link, T>(
 fn make<L: Link, T: PartialEq + Display>(
     session: &mut Session<L>,
     item: &Item,
-    decode: Decode<T>,
+    decode: impl Fn(&[u8]) -> Option<T>,
     change: &Change,
     before: T,
     wanted: T,
@@ -222,7 +356,7 @@ fn make<L: Link, T: PartialEq + Display>(
     let unsure = || format!("the {name} may or may not have changed; `earcup` shows it");
     session.change(change).with_context(unsure)?;
     let reply = session.ask(&item.query).with_context(unsure)?;
-    let after = reply.as_deref().and_then(decode).with_context(unsure)?;
+    let after = reply.as_deref().and_then(&decode).with_context(unsure)?;
     if after != wanted {
         bail!("the headset didn't keep the change: asked for {wanted}, but it has {after}");
     }
@@ -243,6 +377,16 @@ fn decode_button(reply: &[u8]) -> Option<NoiseButton> {
     }
 }
 
+/// The preset in the reply to [`EQ`], likewise.
+fn decode_preset(reply: &[u8]) -> Option<Preset> {
+    match *reply {
+        [0x57, 0x00, id, count, ref levels @ ..] if levels.len() == usize::from(count) => {
+            Some(Preset(id)).filter(|preset| preset.name().is_some())
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,7 +395,8 @@ mod tests {
     fn only_the_list_is_allowed() {
         for command in 0..=255 {
             for subject in 0..=255 {
-                let listed = [(0x68, 0x17), (0x68, 0x30)].contains(&(command, subject));
+                let listed = [(0x58, 0x00), (0x68, 0x17), (0x68, 0x30)];
+                let listed = listed.contains(&(command, subject));
                 assert_eq!(
                     is_allowed(command, subject),
                     listed,
@@ -312,6 +457,67 @@ mod tests {
             &[0x67, 0x30, 1, 0],
         ] {
             assert_eq!(decode_button(unknown), None, "{unknown:02x?}");
+        }
+    }
+
+    #[test]
+    fn a_preset_is_chosen_without_levels_and_announced_with_them() {
+        let change = Change::preset(Preset(0x10));
+        assert_eq!(change.payload(), [0x58, 0x00, 0x10, 0]);
+        for (kind, message, expected) in [
+            (0x0c, &[0x59, 0x00, 0x10, 2, 9, 9][..], true),
+            (0x0c, &[0x59, 0x00, 0x10, 0], true),
+            (0x0c, &[0x59, 0x00, 0xa0, 2, 9, 9], false),
+            (0x0c, &[0x57, 0x00, 0x10, 2, 9, 9], false),
+            (0x0e, &[0x59, 0x00, 0x10, 2, 9, 9], false),
+            (0x0c, &[0x59, 0x00], false),
+            (0x0c, &[], false),
+        ] {
+            let announced = change.is_announced_by(kind, message);
+            assert_eq!(announced, expected, "{kind:02x} {message:02x?}");
+        }
+    }
+
+    #[test]
+    fn only_manual_and_custom_take_levels() {
+        for id in 0..=255 {
+            let made = Change::levels(Preset(id), &[9, 8]);
+            let expected = (0xa0..=0xa5).contains(&id);
+            assert_eq!(made.is_some(), expected, "{id:02x}");
+        }
+        let change = Change::levels(Preset(0xa0), &[9, 8]).unwrap();
+        assert_eq!(change.payload(), [0x58, 0x00, 0xa0, 2, 9, 8]);
+        assert!(change.is_announced_by(0x0c, &[0x59, 0x00, 0xa0, 2, 9, 8]));
+        assert!(!change.is_announced_by(0x0c, &[0x59, 0x00, 0xa0, 2, 9, 9]));
+        // With no levels it would choose the preset.
+        assert_eq!(Change::levels(Preset(0xa0), &[]), None);
+    }
+
+    #[test]
+    fn band_levels() {
+        let is = |band, level| Ok(BandLevel { band, level });
+        assert_eq!("400=3".parse(), is(EqBand::Hz(400), 3));
+        assert_eq!("16000=+6".parse(), is(EqBand::Hz(16000), 6));
+        assert_eq!("clear-bass=-10".parse(), is(EqBand::ClearBass, -10));
+        for text in [
+            "", "400", "400=", "=3", "bass=3", "400=1.5", "400=x", "1=2=3",
+        ] {
+            assert!(text.parse::<BandLevel>().is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn unknown_presets_and_cut_off_levels_are_refused() {
+        assert_eq!(decode_preset(&[0x57, 0, 0xa0, 2, 9, 9]), Some(Preset(0xa0)));
+        for unknown in [
+            &[0x57, 0, 0xff, 2, 9, 9][..],
+            &[0x57, 0, 0xa0, 2, 9],
+            &[0x57, 0, 0xa0, 2, 9, 9, 9],
+            &[0x57, 1, 0xa0, 2, 9, 9],
+            &[0x57, 0, 0xa0],
+            &[],
+        ] {
+            assert_eq!(decode_preset(unknown), None, "{unknown:02x?}");
         }
     }
 
