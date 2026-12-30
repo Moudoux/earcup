@@ -2548,3 +2548,11 @@ fn errors_have_a_kind() {
     let error = latest(&directory.0, "WH-1000XM5").unwrap_err();
     assert_eq!(kind(&error), Kind::NoBackup);
 }
+
+/// The tests of the KDE page use this file, so it has to be what earcup really prints.
+#[test]
+fn the_page_is_tested_with_a_real_status() {
+    let (status, _) = status_of(&mut FakeHeadset::new(XM5));
+    let file: Value = serde_json::from_str(include_str!("../kde/tests/status.json")).unwrap();
+    assert_eq!(serde_json::to_value(status).unwrap(), file);
+}

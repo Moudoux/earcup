@@ -9,6 +9,7 @@ update it when a decision changes.
 - `just check`: what CI runs (rustfmt, clippy `-D warnings`, tests, `cargo audit`).
 - `just test`: unit tests, and `tests/headset.rs`, a fake headset with the replies recorded in `tests/data/`.
 - `just run status`, `just run --trace`: against the headset that is connected. Reading is harmless.
+- `just kde-test`: builds the page for System Settings (`kde/`) and tests it with a fake `earcup`. `just kde-run` opens it.
 - `just arch-build`: the Arch package.
 
 ## Invariants (never break these)
@@ -24,6 +25,7 @@ update it when a decision changes.
 - **A backup is complete or not made,** and never replaces a file.
 - `unsafe` stays in `src/bluetooth.rs`.
 - **Never `eprintln!`:** it panics when nobody reads stderr, halfway through a change. Use `note!`.
+- **No protocol in `kde/`:** the page only runs `earcup` and reads its JSON.
 
 ## Working rules
 

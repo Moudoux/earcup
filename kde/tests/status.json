@@ -1,0 +1,181 @@
+{
+  "device": "AA:BB:CC:DD:EE:FF",
+  "firmware": "2.3.1",
+  "model": "WH-1000XM5",
+  "options": {
+    "auto_power_off": [
+      "when taken off",
+      "never"
+    ],
+    "connection_priority": [
+      "sound quality",
+      "stable connection"
+    ],
+    "dsee": [
+      true,
+      false
+    ],
+    "equalizer": {
+      "bands": [
+        {
+          "hz": 400,
+          "max": 10,
+          "min": -10
+        },
+        {
+          "hz": 1000,
+          "max": 10,
+          "min": -10
+        },
+        {
+          "hz": 2500,
+          "max": 10,
+          "min": -10
+        },
+        {
+          "hz": 6300,
+          "max": 10,
+          "min": -10
+        },
+        {
+          "hz": 16000,
+          "max": 10,
+          "min": -10
+        }
+      ],
+      "clear_bass": {
+        "max": 10,
+        "min": -10
+      },
+      "preset": [
+        "Off",
+        "Bright",
+        "Excited",
+        "Mellow",
+        "Relaxed",
+        "Vocal",
+        "Treble Boost",
+        "Bass Boost",
+        "Speech",
+        "Manual",
+        "Custom 1",
+        "Custom 2"
+      ],
+      "presets_with_levels": [
+        "Manual",
+        "Custom 1",
+        "Custom 2"
+      ]
+    },
+    "multipoint": [
+      true,
+      false
+    ],
+    "noise_button": [
+      "noise cancelling, ambient sound, off",
+      "noise cancelling, ambient sound",
+      "noise cancelling, off",
+      "ambient sound, off"
+    ],
+    "noise_control": {
+      "ambient_level": {
+        "max": 20,
+        "min": 1
+      },
+      "focus_on_voice": [
+        true,
+        false
+      ],
+      "mode": [
+        "noise cancelling",
+        "ambient sound",
+        "off"
+      ]
+    },
+    "pause_when_removed": [
+      true,
+      false
+    ],
+    "speak_to_chat": {
+      "on": [
+        true,
+        false
+      ],
+      "sensitivity": [
+        "auto",
+        "high",
+        "low"
+      ],
+      "timeout": [
+        "short",
+        "standard",
+        "long",
+        "never"
+      ]
+    },
+    "touch_panel": [
+      true,
+      false
+    ],
+    "voice_assistant": [
+      "the phone's own"
+    ],
+    "voice_guidance": [
+      true,
+      false
+    ]
+  },
+  "settings": {
+    "auto_power_off": "when taken off",
+    "battery": {
+      "percent": 73,
+      "charging": false
+    },
+    "codec": "LDAC",
+    "connection_priority": "sound quality",
+    "dsee": true,
+    "equalizer": {
+      "bands": [
+        {
+          "hz": 400,
+          "level": 10
+        },
+        {
+          "hz": 1000,
+          "level": 7
+        },
+        {
+          "hz": 2500,
+          "level": 0
+        },
+        {
+          "hz": 6300,
+          "level": 3
+        },
+        {
+          "hz": 16000,
+          "level": 6
+        }
+      ],
+      "clear_bass": 10,
+      "preset": "Manual"
+    },
+    "multipoint": true,
+    "noise_button": "noise cancelling, ambient sound",
+    "noise_control": {
+      "ambient_level": 20,
+      "focus_on_voice": false,
+      "mode": "noise cancelling"
+    },
+    "pause_when_removed": true,
+    "speak_to_chat": {
+      "on": false,
+      "sensitivity": "auto",
+      "timeout": "standard"
+    },
+    "touch_panel": true,
+    "voice_assistant": "the phone's own",
+    "voice_guidance": true
+  },
+  "unanswered": []
+}

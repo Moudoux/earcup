@@ -1,0 +1,16 @@
+{
+    "KPlugin": {
+        "BugReportUrl": "https://github.com/Moudoux/earcup/issues",
+        "Description": "Settings of Sony headphones",
+        "FormFactors": [
+            "desktop"
+        ],
+        "Icon": "audio-headphones",
+        "License": "MIT",
+        "Name": "Headphones",
+        "Website": "https://github.com/Moudoux/earcup"
+    },
+    "X-KDE-Keywords": "headphones,headset,sony,earcup,noise cancelling,ambient sound,equaliser,equalizer,multipoint,bluetooth",
+    "X-KDE-System-Settings-Parent-Category": "hardware",
+    "X-KDE-Weight": 21
+}

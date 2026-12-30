@@ -1,4 +1,4 @@
-# Lint, tests, audit, and a release build that must be static.
+# Lint, tests, audit, a release build that must be static, and the page for KDE.
 name: CI
 
 on:
@@ -52,3 +52,26 @@ jobs:
       - name: Install cargo-audit
         run: cargo install cargo-audit --version 0.23.0 --locked
       - run: cargo audit -D warnings
+
+  # Ubuntu 24.04 has no Plasma 6. The image is pinned, but its packages are updated: Arch only has the
+  # newest ones, which is also what the page has to work with.
+  kde:
+    runs-on: ubuntu-24.04
+    container: archlinux:base-devel@sha256:b24d40a3edadc14246e3a45f250e92e4f3b64a2ba56d0ba9af91e22e3f5f9dd8
+    steps:
+      - name: Plasma's libraries
+        run: >
+          pacman -Syu --noconfirm --needed
+          cmake extra-cmake-modules git kcmutils kirigami ninja qqc2-desktop-style qt6-declarative
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        run: |
+          cmake -S kde -B target/kde -G Ninja
+          cmake --build target/kde
+      - run: ctest --test-dir target/kde --output-on-failure
+      - name: KDE can open it
+        run: kcmshell6 --smoke-test "$PWD/target/kde/bin/plasma/kcms/systemsettings/kcm_earcup.so"
+        env:
+          QT_QPA_PLATFORM: offscreen
