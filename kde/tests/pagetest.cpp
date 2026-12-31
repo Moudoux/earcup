@@ -13,8 +13,10 @@
 #include <QQmlListReference>
 #include <QQuickItem>
 #include <QQuickWidget>
+#include <QQuickWindow>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QUrl>
 #include <QWidget>
 
 #include <algorithm>
@@ -30,10 +32,14 @@ private Q_SLOTS:
     void initTestCase()
     {
         QVERIFY(m_folder.isValid());
-        QFile file(QStringLiteral(STATUS));
-        QVERIFY(file.open(QIODevice::ReadOnly));
-        m_status = QJsonDocument::fromJson(file.readAll()).object();
+        QFile status(QStringLiteral(STATUS));
+        QVERIFY(status.open(QIODevice::ReadOnly));
+        m_status = QJsonDocument::fromJson(status.readAll()).object();
         QVERIFY(!m_status.isEmpty());
+        QFile preview(QStringLiteral(PREVIEW));
+        QVERIFY(preview.open(QIODevice::ReadOnly));
+        m_preview = QJsonDocument::fromJson(preview.readAll()).object();
+        QVERIFY(!m_preview.isEmpty());
         m_path = qgetenv("PATH");
     }
 
@@ -499,6 +505,228 @@ private Q_SLOTS:
         QTRY_VERIFY(!m_module->needsSave());
     }
 
+    void backsUp()
+    {
+        openWith(m_status);
+        press(u"Improve compressed music (DSEE)"_s);
+        QTRY_VERIFY(m_module->needsSave());
+        prepare(u"backup"_s, QJsonDocument(QJsonObject{{u"file"_s, u"/backups/<new>.json"_s}, {u"settings"_s, QJsonObject()}}).toJson(), 0, 1);
+        trigger(u"Back Up"_s);
+        QTRY_VERIFY(shows(u"Backing up…"_s));
+        QVERIFY(!m_module->needsSave());
+        QTRY_VERIFY(mentions(u"Saved a backup: /backups/&lt;new>.json"_s));
+        QCOMPARE(commands(), (QStringList{u"status --json"_s, u"backup --json --device AA:BB:CC:DD:EE:FF"_s}));
+        // It has nothing to do with what isn't applied yet.
+        QTRY_VERIFY(m_module->needsSave());
+        QVERIFY(!isChecked(u"Improve compressed music (DSEE)"_s));
+        picture(u"backed-up"_s);
+    }
+
+    void saysWhyThereIsNoBackup()
+    {
+        openWith(m_status);
+        prepare(u"backup"_s, error(u"other"_s, u"no backup made: the headset didn't answer about dsee. Try again"_s), 2, 0);
+        trigger(u"Back Up"_s);
+        QTRY_VERIFY(mentions(u"No backup was made. the headset didn't answer about dsee. Try again"_s));
+        QTRY_COMPARE(arguments(), u"status --json"_s);
+    }
+
+    /// Half a backup would be in the way of every later change.
+    void finishesTheBackupWhenThePageIsClosed()
+    {
+        openWith(m_status);
+        prepare(u"backup"_s, "{}", 0, 1);
+        trigger(u"Back Up"_s);
+        m_window.reset();
+        QTRY_VERIFY(QFile::exists(m_folder.filePath(u"finished"_s)));
+    }
+
+    void restoresABackup()
+    {
+        openWith(m_status);
+        press(u"Improve compressed music (DSEE)"_s);
+        QTRY_VERIFY(m_module->needsSave());
+        prepare(u"compare"_s, QJsonDocument(m_preview).toJson(), 1, 1);
+        trigger(u"Restore…"_s);
+        QTRY_VERIFY(shows(u"Comparing…"_s));
+        QTRY_VERIFY(shows(u"Restore this backup?"_s));
+        QVERIFY(mentions(u"WH-1000XM5, "_s) && mentions(u"2026"_s));
+        QVERIFY(shows(u"Equaliser"_s));
+        QVERIFY(shows(u"never → when taken off"_s));
+        QVERIFY(mentions(u"The headphones drop all their Bluetooth connections for a few seconds."_s));
+        QVERIFY(mentions(u"This interrupts the sound and changes the codec."_s));
+        QVERIFY(mentions(u"didn’t apply is dropped"_s));
+        QVERIFY(!mentions(u"The backup is from firmware"_s));
+        QVERIFY(!shows(u"These differ, but can’t be restored:"_s));
+        picture(u"restore"_s);
+        const QString dryRun = u"restore --dry-run --json --device AA:BB:CC:DD:EE:FF"_s;
+        QCOMPARE(commands(), (QStringList{u"status --json"_s, dryRun}));
+
+        prepare(u"restore"_s, restored({}, {}, {}), 0, 1);
+        click(u"Restore"_s);
+        QTRY_VERIFY(shows(u"Restoring…"_s));
+        QTRY_VERIFY(mentions(u"All settings are as in the backup."_s));
+        QTRY_COMPARE(commands().size(), 4);
+        QCOMPARE(commands().mid(2), (QStringList{u"restore --yes --json --device AA:BB:CC:DD:EE:FF /backups/one.json"_s, u"status --json"_s}));
+        QTRY_VERIFY(!shows(u"Reading…"_s));
+        QVERIFY(!m_module->needsSave());
+        QVERIFY(isChecked(u"Improve compressed music (DSEE)"_s));
+        QVERIFY(!shows(u"Restore this backup?"_s));
+        picture(u"restored"_s);
+    }
+
+    void restoringCanBeCancelled()
+    {
+        openWith(m_status);
+        press(u"Improve compressed music (DSEE)"_s);
+        prepare(u"compare"_s, QJsonDocument(m_preview).toJson(), 1, 0);
+        trigger(u"Restore…"_s);
+        QTRY_VERIFY(shows(u"Restore this backup?"_s));
+        click(u"Cancel"_s);
+        QTRY_VERIFY(!shows(u"Restore this backup?"_s));
+        QCOMPARE(commands().size(), 2);
+        QVERIFY(m_module->needsSave());
+        // The same answer again opens it again.
+        trigger(u"Restore…"_s);
+        QTRY_VERIFY(shows(u"Restore this backup?"_s));
+    }
+
+    void saysWhatCantBeRestored()
+    {
+        openWith(m_status);
+        QJsonObject preview = m_preview;
+        preview["skipped"_L1] = QJsonArray{QJsonObject{{u"setting"_s, u"Quick access"_s}, {u"reason"_s, u"earcup can't set it"_s}}};
+        preview["changes"_L1] = QJsonArray{m_preview["changes"_L1][1]};
+        preview["drops_connections"_L1] = false;
+        preview["changes_codec"_L1] = false;
+        preview["firmware"_L1] = u"1.0.0"_s;
+        prepare(u"compare"_s, QJsonDocument(preview).toJson(), 1, 0);
+        trigger(u"Restore…"_s);
+        QTRY_VERIFY(shows(u"These differ, but can’t be restored:"_s));
+        QVERIFY(shows(u"earcup can't set it"_s));
+        QVERIFY(mentions(u"The backup is from firmware 1.0.0, and the headphones have 2.3.1 now."_s));
+        QVERIFY(!mentions(u"Bluetooth connections"_s));
+        picture(u"skipped"_s);
+        prepare(u"restore"_s, restored({}, {}, {u"Quick access"_s}), 1, 0);
+        click(u"Restore"_s);
+        QTRY_VERIFY(mentions(u"Still different: Quick access."_s));
+        // It takes a moment to fade.
+        QTRY_VERIFY(!shows(u"Cancel"_s));
+
+        preview["changes"_L1] = QJsonArray();
+        prepare(u"compare"_s, QJsonDocument(preview).toJson(), 1, 0);
+        QTRY_VERIFY(!shows(u"Reading…"_s));
+        trigger(u"Restore…"_s);
+        QTRY_VERIFY(shows(u"There is nothing to restore"_s));
+        QVERIFY(!shows(u"Restore"_s));
+        QVERIFY(shows(u"Close"_s));
+    }
+
+    void saysWhenABackupIsTheSame()
+    {
+        openWith(m_status);
+        QJsonObject preview = m_preview;
+        preview["changes"_L1] = QJsonArray();
+        preview["drops_connections"_L1] = false;
+        preview["changes_codec"_L1] = false;
+        prepare(u"compare"_s, QJsonDocument(preview).toJson(), 0, 0);
+        trigger(u"Restore…"_s);
+        QTRY_VERIFY(shows(u"The headphones already have these settings."_s));
+        QVERIFY(!shows(u"Restore"_s));
+        picture(u"same"_s);
+    }
+
+    /// Without a backup, or with a file that isn't one, another file can be picked.
+    void anotherFileCanBePicked()
+    {
+        openWith(m_status);
+        prepare(u"compare"_s, error(u"no_backup"_s, u"no backup"_s), 2, 0);
+        trigger(u"Restore…"_s);
+        QTRY_VERIFY(shows(u"There is no backup of these headphones yet"_s));
+        QVERIFY(shows(u"Other File…"_s));
+        QVERIFY(!shows(u"Restore"_s));
+        picture(u"no-backup"_s);
+        click(u"Close"_s);
+        QTRY_VERIFY(!shows(u"Other File…"_s));
+
+        prepare(u"compare"_s, error(u"other"_s, u"/a file.json isn't an earcup backup"_s), 2, 0);
+        pick(QUrl::fromLocalFile(u"/a file.json"_s));
+        QTRY_VERIFY(shows(u"/a file.json isn't an earcup backup"_s));
+        QCOMPARE(arguments(), u"restore --dry-run --json --device AA:BB:CC:DD:EE:FF /a file.json"_s);
+        click(u"Close"_s);
+        QTRY_VERIFY(!shows(u"Other File…"_s));
+
+        // Never the newest one instead.
+        const qsizetype before = commands().size();
+        pick(QUrl(u"https://example.com/one.json"_s));
+        QTRY_VERIFY(shows(u"The file has to be on this computer."_s));
+        QCOMPARE(commands().size(), before);
+    }
+
+    void saysWhatWasntRestored()
+    {
+        openWith(m_status);
+        prepare(u"compare"_s, QJsonDocument(m_preview).toJson(), 1, 0);
+        trigger(u"Restore…"_s);
+        QTRY_VERIFY(shows(u"Restore this backup?"_s));
+        prepare(u"restore"_s, restored({{u"DSEE"_s, u"not_kept"_s}}, {u"Multipoint"_s}, {u"DSEE"_s, u"Multipoint"_s}), 1, 0);
+        click(u"Restore"_s);
+        QTRY_VERIFY(mentions(u"DSEE: the headphones didn’t keep the change."_s));
+        QVERIFY(mentions(u"Not tried, because the connection was lost: Multipoint."_s));
+        QVERIFY(mentions(u"The other changes were made."_s));
+        QTRY_COMPARE(arguments(), u"status --json"_s);
+    }
+
+    void saysWhyRestoringFailed_data()
+    {
+        QTest::addColumn<QByteArray>("answer");
+        QTest::addColumn<QString>("text");
+        QTest::newRow("before") << error(u"connection_lost"_s, u"nothing changed: gone"_s) << u"Nothing was changed. The headphones don’t answer."_s;
+        QTest::newRow("after") << error(u"connection_lost"_s, u"some settings may have changed"_s) << u"Restoring wasn’t finished: some settings may have changed"_s;
+        QTest::newRow("panic") << QByteArray("panic") << u"Some changes may have been made."_s;
+    }
+
+    void saysWhyRestoringFailed()
+    {
+        QFETCH(QByteArray, answer);
+        QFETCH(QString, text);
+        openWith(m_status);
+        prepare(u"compare"_s, QJsonDocument(m_preview).toJson(), 1, 0);
+        trigger(u"Restore…"_s);
+        QTRY_VERIFY(shows(u"Restore this backup?"_s));
+        prepare(u"restore"_s, answer, 2, 0);
+        click(u"Restore"_s);
+        QTRY_VERIFY(mentions(text));
+        QTRY_COMPARE(arguments(), u"status --json"_s);
+    }
+
+    /// When they are gone there is nothing to pick a file for.
+    void comparingNeedsTheHeadphones()
+    {
+        openWith(m_status);
+        const QByteArray gone = error(u"not_connected"_s, u"gone"_s);
+        prepare(u"compare"_s, gone, 2, 0);
+        answer(gone, 2);
+        trigger(u"Restore…"_s);
+        QTRY_VERIFY(mentions(u"The backup can’t be compared. No headphones connected."_s));
+        QTRY_VERIFY(shows(u"No headphones connected"_s));
+        QVERIFY(!shows(u"Other File…"_s));
+    }
+
+    void finishesRestoringWhenThePageIsClosed()
+    {
+        openWith(m_status);
+        prepare(u"compare"_s, QJsonDocument(m_preview).toJson(), 1, 0);
+        trigger(u"Restore…"_s);
+        QTRY_VERIFY(shows(u"Restore this backup?"_s));
+        prepare(u"restore"_s, restored({}, {}, {}), 0, 1);
+        click(u"Restore"_s);
+        QTRY_VERIFY(shows(u"Restoring…"_s));
+        m_window.reset();
+        QVERIFY(!QFile::exists(m_folder.filePath(u"finished"_s)));
+        QTRY_VERIFY(QFile::exists(m_folder.filePath(u"finished"_s)));
+    }
+
 private:
     /// Makes an `earcup` that prints this, for `status`.
     void answer(const QByteArray &output, int code = 0, int seconds = 0)
@@ -506,12 +734,14 @@ private:
         prepare(u"status"_s, output, code, seconds);
     }
 
-    /// The same for `apply`, which also keeps its input, and leaves a file when it's done.
+    /// The same for `apply`, which also keeps its input, and leaves a file when it's done, as
+    /// `backup` and `restore` do.
     void answerApply(const QByteArray &output, int code = 0, int seconds = 0)
     {
         prepare(u"apply"_s, output, code, seconds);
     }
 
+    /// `compare` is `restore --dry-run`.
     void prepare(const QString &command, const QByteArray &output, int code, int seconds)
     {
         write(u"answer-"_s + command, output);
@@ -519,15 +749,17 @@ private:
         write(u"run-"_s + command, u"%1 %2"_s.arg(seconds).arg(code).toUtf8());
         const QString script = u"#!/bin/sh\n"
                                "echo \"$*\" >> '%1/arguments'\n"
-                               "read -r seconds code < '%1/run-'\"$1\"\n"
-                               "if [ \"$1\" = status ]; then\n"
+                               "name=$1\n"
+                               "[ \"$2\" != --dry-run ] || name=compare\n"
+                               "read -r seconds code < '%1/run-'\"$name\"\n"
+                               "if [ \"$name\" = status ]; then\n"
                                "  [ \"$seconds\" = 0 ] || exec sleep \"$seconds\"\n"
                                "else\n"
                                "  cat > '%1/input'\n"
                                "  sleep \"$seconds\"\n"
-                               "  touch '%1/finished'\n"
+                               "  [ \"$name\" = compare ] || touch '%1/finished'\n"
                                "fi\n"
-                               "cat '%1/answer-'\"$1\"\n"
+                               "cat '%1/answer-'\"$name\"\n"
                                "exit \"$code\"\n"_s;
         write(u"earcup"_s, script.arg(folder).toUtf8());
         QFile::setPermissions(m_folder.filePath(u"earcup"_s), QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
@@ -552,6 +784,25 @@ private:
                                          {u"not_tried"_s, leaves},
                                          {u"status"_s, status}})
             .toJson();
+    }
+
+    static QByteArray error(const QString &kind, const QString &message)
+    {
+        return QJsonDocument(QJsonObject{{u"error"_s, QJsonObject{{u"kind"_s, kind}, {u"message"_s, message}}}}).toJson();
+    }
+
+    /// What `earcup restore --yes --json` prints. `failed` has the kinds of the errors.
+    static QByteArray restored(const QMap<QString, QString> &failed, const QStringList &left, const QStringList &different)
+    {
+        QJsonObject answer = QJsonDocument::fromJson(report({u"Noise button"_s}, failed, left, {})).object();
+        answer["restored"_L1] = answer.take("applied"_L1);
+        answer.remove("status"_L1);
+        QJsonArray differences;
+        for (const QString &setting : different) {
+            differences << QJsonObject{{u"setting"_s, setting}};
+        }
+        answer["differences"_L1] = differences;
+        return QJsonDocument(answer).toJson();
     }
 
     /// The usual status with one setting changed.
@@ -628,7 +879,8 @@ private:
     {
         QList<QQuickItem *> found;
         const auto view = m_module->widget()->findChild<QQuickWidget *>();
-        QList<QQuickItem *> left{view->rootObject()};
+        // Dialogs are next to the page, not in it.
+        QList<QQuickItem *> left{view->quickWindow()->contentItem()};
         while (!left.isEmpty()) {
             QQuickItem *item = left.takeFirst();
             if (item->isVisible()) {
@@ -743,13 +995,39 @@ private:
         }
     }
 
-    /// The button is in the title bar of the window.
+    /// Presses a button of the dialog, which takes no clicks until it's fully open.
+    void click(const QString &text) const
+    {
+        QTRY_VERIFY2(isEnabled(text), qPrintable(text));
+        QVERIFY(QMetaObject::invokeMethod(find(text), "click"));
+    }
+
     void refresh() const
+    {
+        trigger(u"Refresh"_s);
+    }
+
+    /// Presses a button in the title bar of the window.
+    void trigger(const QString &text) const
     {
         const auto page = m_module->widget()->findChild<QQuickWidget *>()->rootObject()->property("pageStack").value<QObject *>();
         const QQmlListReference actions(page->property("currentItem").value<QObject *>(), "actions");
-        QVERIFY(actions.count() > 0 && actions.at(0)->property("enabled").toBool());
-        QVERIFY(QMetaObject::invokeMethod(actions.at(0), "trigger"));
+        for (qsizetype i = 0; i < actions.count(); ++i) {
+            if (actions.at(i)->property("text").toString() == text) {
+                QTRY_VERIFY(actions.at(i)->property("enabled").toBool());
+                QVERIFY(QMetaObject::invokeMethod(actions.at(i), "trigger"));
+                return;
+            }
+        }
+        QFAIL(qPrintable(text));
+    }
+
+    /// As if the file dialog had it.
+    void pick(const QUrl &file) const
+    {
+        const auto page = m_module->widget()->findChild<QQuickWidget *>()->rootObject()->property("pageStack").value<QObject *>();
+        const auto earcup = page->property("currentItem").value<QObject *>()->property("earcup").value<QObject *>();
+        QVERIFY(QMetaObject::invokeMethod(earcup, "compare", Q_ARG(QUrl, file)));
     }
 
     void picture(const QString &name)
@@ -764,6 +1042,8 @@ private:
     QTemporaryDir m_folder;
     QByteArray m_path;
     QJsonObject m_status;
+    /// A backup in which everything is different.
+    QJsonObject m_preview;
     std::unique_ptr<QWidget> m_window;
     /// Belongs to the window, as in System Settings.
     KCModule *m_module = nullptr;

@@ -5,6 +5,7 @@ target_link_libraries(pagetest PRIVATE Qt6::QuickWidgets Qt6::Test Qt6::Widgets 
 target_compile_definitions(pagetest PRIVATE
     PAGE="$<TARGET_FILE:kcm_earcup>"
     STATUS="${CMAKE_CURRENT_SOURCE_DIR}/status.json"
+    PREVIEW="${CMAKE_CURRENT_SOURCE_DIR}/restore.json"
 )
 add_dependencies(pagetest kcm_earcup)
 

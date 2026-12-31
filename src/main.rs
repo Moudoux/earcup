@@ -638,6 +638,7 @@ fn run_apply(
 /// What a restore would do. Changes and saves nothing.
 fn preview_restore(json: bool, file: Option<&Path>, now: &Readout) -> Result<(String, ExitCode)> {
     let (path, backup) = backup_of(&now.model, file)?;
+    mention_firmware(&backup, now);
     let plan = Plan::new(&backup.replies, &now.replies);
     let is_same = plan.changes.is_empty() && plan.skipped.is_empty();
     let code = if is_same {
@@ -646,13 +647,7 @@ fn preview_restore(json: bool, file: Option<&Path>, now: &Readout) -> Result<(St
         ExitCode::from(1)
     };
     let text = if json {
-        pretty(&json!({
-            "file": path,
-            "changes": plan.changes.iter().map(restore_json).collect::<Vec<_>>(),
-            "skipped": skipped_json(&plan),
-            "drops_connections": plan.drops_connections(),
-            "changes_codec": plan.changes_codec(),
-        }))?
+        pretty(&plan.preview(&path, &backup))?
     } else if is_same {
         format!("Same as {}\n", path.display())
     } else {
@@ -661,14 +656,15 @@ fn preview_restore(json: bool, file: Option<&Path>, now: &Readout) -> Result<(St
     Ok((text, code))
 }
 
-fn restore_json(change: &Planned) -> serde_json::Value {
-    json!({"setting": change.label, "before": change.now, "backup": change.wanted})
-}
-
-fn skipped_json(plan: &Plan) -> Vec<serde_json::Value> {
-    let skipped = plan.skipped.iter();
-    let skipped = skipped.map(|s| json!({"setting": s.label, "reason": s.reason}));
-    skipped.collect()
+/// The settings of another firmware may mean something else.
+fn mention_firmware(backup: &Backup, now: &Readout) {
+    if backup.firmware != now.firmware {
+        note!(
+            "earcup: the backup is from firmware {}, and the headphones have {} now",
+            backup.firmware,
+            now.firmware
+        );
+    }
 }
 
 fn run_restore(
@@ -679,14 +675,8 @@ fn run_restore(
     yes: bool,
 ) -> Result<(String, ExitCode)> {
     let (path, backup) = backup_of(&now.model, file)?;
+    mention_firmware(&backup, now);
     let plan = Plan::new(&backup.replies, &now.replies);
-    if backup.firmware != now.firmware {
-        note!(
-            "earcup: the backup is from firmware {}, and the headphones have {} now",
-            backup.firmware,
-            now.firmware
-        );
-    }
     if plan.changes.is_empty() {
         let restored = Restored::default();
         return restore_report(cli.json, &path, &plan, &restored, &[]);
@@ -782,7 +772,7 @@ fn restore_report(
     };
     if json {
         let failed = restored.failed.iter().map(|(c, error)| {
-            let mut failed = restore_json(c);
+            let mut failed = c.in_words();
             failed["error"] = failure::to_json(failure::kind_of_change(error), error);
             failed
         });
@@ -791,10 +781,10 @@ fn restore_report(
         );
         let text = pretty(&json!({
             "file": path,
-            "restored": restored.done.iter().map(restore_json).collect::<Vec<_>>(),
+            "restored": restored.done.iter().map(Planned::in_words).collect::<Vec<_>>(),
             "failed": failed.collect::<Vec<_>>(),
-            "not_tried": restored.left.iter().map(restore_json).collect::<Vec<_>>(),
-            "skipped": skipped_json(plan),
+            "not_tried": restored.left.iter().map(Planned::in_words).collect::<Vec<_>>(),
+            "skipped": plan.skipped_json(),
             "differences": differences.collect::<Vec<_>>(),
         }))?;
         return Ok((text, code));

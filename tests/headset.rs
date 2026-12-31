@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io::{self, ErrorKind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -2555,4 +2555,17 @@ fn the_page_is_tested_with_a_real_status() {
     let (status, _) = status_of(&mut FakeHeadset::new(XM5));
     let file: Value = serde_json::from_str(include_str!("../kde/tests/status.json")).unwrap();
     assert_eq!(serde_json::to_value(status).unwrap(), file);
+}
+
+/// What `earcup restore --dry-run --json` prints, with everything different.
+#[test]
+fn the_page_is_tested_with_a_real_preview() {
+    let original = read_from(&mut FakeHeadset::new(XM5)).unwrap();
+    let mut backup = Backup::new(&original, SystemTime::UNIX_EPOCH).unwrap();
+    backup.created = "2026-12-30T12:31:42Z".to_owned();
+    let now = read_from(&mut all_different()).unwrap();
+    let plan = Plan::new(&backup.replies, &now.replies);
+    let preview = plan.preview(Path::new("/backups/one.json"), &backup);
+    let file: Value = serde_json::from_str(include_str!("../kde/tests/restore.json")).unwrap();
+    assert_eq!(preview, file, "{preview:#}");
 }

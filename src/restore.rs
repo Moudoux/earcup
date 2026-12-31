@@ -2,12 +2,13 @@
 //! several changes are made, and making them, which `apply.rs` uses too. It has no messages of its
 //! own: everything is changed, and read back, by the functions of `change.rs`.
 
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use crate::backup::settings_only;
+use crate::backup::{Backup, settings_only};
 use crate::change::{
     self, BandLevel, ChatOption, ChatOptions, Multipoint, decode_assistant, decode_chat_options,
     decode_dsee, decode_guidance, decode_noise_control, decode_pause, decode_preset,
@@ -40,6 +41,11 @@ impl Planned {
     /// What is asked for, in the shape of [`settings::Settings`].
     pub fn to_json(&self) -> Value {
         self.step.to_json()
+    }
+
+    /// For `earcup restore --json`, in words.
+    pub fn in_words(&self) -> Value {
+        json!({"setting": self.label, "before": self.now, "backup": self.wanted})
     }
 }
 
@@ -150,6 +156,26 @@ impl Plan {
     pub fn changes_codec(&self) -> bool {
         let mut steps = self.changes.iter().map(|change| &change.step);
         steps.any(|step| matches!(step, Step::ConnectionPriority(_)))
+    }
+
+    /// What `earcup restore --dry-run --json` prints: what a restore of `backup`, which is in
+    /// `file`, would do.
+    pub fn preview(&self, file: &Path, backup: &Backup) -> Value {
+        json!({
+            "file": file,
+            "created": backup.created,
+            "firmware": backup.firmware,
+            "changes": self.changes.iter().map(Planned::in_words).collect::<Vec<_>>(),
+            "skipped": self.skipped_json(),
+            "drops_connections": self.drops_connections(),
+            "changes_codec": self.changes_codec(),
+        })
+    }
+
+    pub fn skipped_json(&self) -> Vec<Value> {
+        let skipped = self.skipped.iter();
+        let skipped = skipped.map(|s| json!({"setting": s.label, "reason": s.reason}));
+        skipped.collect()
     }
 
     fn skip(&mut self, label: impl Into<String>, reason: impl Into<String>) {

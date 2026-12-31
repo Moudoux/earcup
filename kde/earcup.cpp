@@ -30,6 +30,16 @@ bool isUsable(const QJsonObject &status)
     return status["settings"_L1].isObject() && status["options"_L1].isObject();
 }
 
+/// The answer to anything but reading. One that has neither an error nor `key` makes no sense.
+QJsonObject parse(const QByteArray &output, QLatin1StringView key)
+{
+    const QJsonObject answer = QJsonDocument::fromJson(output).object();
+    if (answer["error"_L1].isObject() || answer.contains(key)) {
+        return answer;
+    }
+    return {{u"error"_s, QJsonObject{{u"kind"_s, u"unreadable"_s}}}};
+}
+
 /// A setting by its path. Undefined if the headset hasn't got it.
 QJsonValue at(const QJsonObject &settings, const QString &path)
 {
@@ -80,9 +90,9 @@ bool Earcup::isBusy() const
     return !m_process.isNull();
 }
 
-bool Earcup::isApplying() const
+QString Earcup::task() const
 {
-    return isBusy() && m_isApplying;
+    return m_task;
 }
 
 QJsonObject Earcup::changes() const
@@ -93,6 +103,11 @@ QJsonObject Earcup::changes() const
 QJsonObject Earcup::outcome() const
 {
     return m_outcome;
+}
+
+QJsonObject Earcup::comparison() const
+{
+    return m_comparison;
 }
 
 bool Earcup::isRead() const
@@ -147,28 +162,75 @@ void Earcup::apply()
         return;
     }
     setOutcome({});
-    m_isApplying = true;
     const QStringList arguments{u"apply"_s, u"--json"_s, u"--device"_s, m_changesFor};
     const QByteArray input = QJsonDocument(request()).toJson(QJsonDocument::Compact);
-    start(new Unstoppable(this), arguments, input, [this](const QByteArray &output) {
+    start(u"apply"_s, new Unstoppable(this), arguments, input, [this](const QByteArray &output) {
         finishApplying(output);
     });
 }
 
+void Earcup::backUp()
+{
+    if (!isRead() || isBusy()) {
+        return;
+    }
+    setOutcome({});
+    const QStringList arguments{u"backup"_s, u"--json"_s, u"--device"_s, m_status.value("device"_L1).toString()};
+    start(u"backup"_s, new Unstoppable(this), arguments, {}, [this](const QByteArray &output) {
+        finishBackingUp(output);
+    });
+}
+
+void Earcup::compare(const QUrl &file)
+{
+    if (!isRead() || isBusy()) {
+        return;
+    }
+    setOutcome({});
+    setComparison({});
+    QStringList arguments{u"restore"_s, u"--dry-run"_s, u"--json"_s, u"--device"_s, m_status.value("device"_L1).toString()};
+    if (!file.isEmpty()) {
+        // Without a path it would be the newest, which isn't the one that was picked.
+        if (!file.isLocalFile()) {
+            setComparison({{u"error"_s, QJsonObject{{u"kind"_s, u"not_local"_s}}}});
+            return;
+        }
+        arguments << file.toLocalFile();
+    }
+    start(u"compare"_s, new QProcess(this), arguments, {}, [this](const QByteArray &output) {
+        finishComparing(output);
+    });
+}
+
+void Earcup::restore()
+{
+    // The file by name: the newest may be another one by now.
+    const QString file = m_comparison.value("file"_L1).toString();
+    if (!isRead() || isBusy() || file.isEmpty()) {
+        return;
+    }
+    setOutcome({});
+    m_changes = {};
+    const QStringList arguments{u"restore"_s, u"--yes"_s, u"--json"_s, u"--device"_s, m_status.value("device"_L1).toString(), file};
+    start(u"restore"_s, new Unstoppable(this), arguments, {}, [this](const QByteArray &output) {
+        finishRestoring(output);
+    });
+    Q_EMIT changesChanged();
+}
+
 void Earcup::startReading()
 {
-    m_isApplying = false;
     QStringList arguments{u"status"_s, u"--json"_s};
     if (!m_device.isEmpty()) {
         arguments << u"--device"_s << m_device;
     }
     // Reading may be stopped halfway, which is what QProcess does when the page is closed.
-    start(new QProcess(this), arguments, {}, [this](const QByteArray &output) {
+    start(u"status"_s, new QProcess(this), arguments, {}, [this](const QByteArray &output) {
         finishReading(output);
     });
 }
 
-void Earcup::start(QProcess *process, const QStringList &arguments, const QByteArray &input, const Finish &finish)
+void Earcup::start(const QString &task, QProcess *process, const QStringList &arguments, const QByteArray &input, const Finish &finish)
 {
     const QString program = QStandardPaths::findExecutable(u"earcup"_s);
     if (program.isEmpty()) {
@@ -177,6 +239,7 @@ void Earcup::start(QProcess *process, const QStringList &arguments, const QByteA
         return;
     }
     m_process = process;
+    m_task = task;
     // Errors are in the JSON too.
     process->setStandardErrorFile(QProcess::nullDevice());
     connect(process, &QProcess::finished, this, [this, process, finish] {
@@ -225,7 +288,8 @@ void Earcup::finishReading(const QByteArray &output)
 
 void Earcup::finishApplying(const QByteArray &output)
 {
-    QJsonObject report = QJsonDocument::fromJson(output).object();
+    // If it makes no sense, some of them may have been made. The next reading tells which.
+    QJsonObject report = parse(output, "applied"_L1);
     const QJsonObject status = report.take("status"_L1).toObject();
     if (report.value("applied"_L1).isArray()) {
         QSet<QString> unfinished;
@@ -241,9 +305,6 @@ void Earcup::finishApplying(const QByteArray &output)
                 m_changes.remove(path);
             }
         }
-    } else if (!report.value("error"_L1).isObject()) {
-        // It may have made some of them. The next reading tells which.
-        report = {{u"error"_s, QJsonObject{{u"kind"_s, u"unreadable"_s}}}};
     }
     setOutcome(report);
     if (isUsable(status)) {
@@ -252,6 +313,38 @@ void Earcup::finishApplying(const QByteArray &output)
         startReading();
         Q_EMIT changesChanged();
     }
+}
+
+void Earcup::finishBackingUp(const QByteArray &output)
+{
+    const QJsonObject report = parse(output, "file"_L1);
+    setOutcome(report);
+    if (report.contains("error"_L1)) {
+        startReading();
+    } else {
+        Q_EMIT changed();
+    }
+}
+
+void Earcup::finishComparing(const QByteArray &output)
+{
+    const QJsonObject report = parse(output, "changes"_L1);
+    const QString kind = report["error"_L1]["kind"_L1].toString();
+    // Something is wrong with the headphones, not with the backup.
+    if (kind == "not_connected"_L1 || kind == "connection_lost"_L1 || kind == "unsupported"_L1) {
+        setOutcome(report);
+        startReading();
+    } else {
+        setComparison(report);
+        Q_EMIT changed();
+    }
+}
+
+void Earcup::finishRestoring(const QByteArray &output)
+{
+    setOutcome(parse(output, "restored"_L1));
+    // Its answer doesn't have the settings.
+    startReading();
 }
 
 /// Takes a new reading. What was changed and is that way now, isn't a change any more.
@@ -279,9 +372,21 @@ void Earcup::fail(const QString &kind, const QString &message)
 
 void Earcup::setOutcome(const QJsonObject &outcome)
 {
-    if (m_outcome != outcome) {
-        m_outcome = outcome;
+    QJsonObject next = outcome;
+    if (!next.isEmpty()) {
+        next["task"_L1] = m_task;
+    }
+    if (m_outcome != next) {
+        m_outcome = next;
         Q_EMIT outcomeChanged();
+    }
+}
+
+void Earcup::setComparison(const QJsonObject &comparison)
+{
+    if (m_comparison != comparison) {
+        m_comparison = comparison;
+        Q_EMIT comparisonChanged();
     }
 }
 

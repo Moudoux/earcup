@@ -1,8 +1,10 @@
 // The page. What it shows is `earcup status --json`: a setting that isn't in `settings` isn't
 // shown, and one that isn't in `options` can't be changed. What the user picks goes to
-// `earcup.change`, and is only sent with Apply.
+// `earcup.change`, and is only sent with Apply. Restoring a backup asks first, in a dialog.
+import QtCore
 import QtQuick
 import QtQuick.Controls as QQC2
+import QtQuick.Dialogs
 import QtQuick.Layouts
 import org.kde.kcmutils as KCM
 import org.kde.kirigami as Kirigami
@@ -119,16 +121,33 @@ KCM.SimpleKCM {
             return i18n("%1: the change failed. %2", label, plain(entry.error.message));
         }
     }
+    function whyNothing(outcome) {
+        const error = outcome.error;
+        const isChange = outcome.task === "apply" || outcome.task === "restore";
+        if (error.kind === "unreadable") {
+            return isChange
+                ? i18n("The earcup program stopped, or gave an answer that this page doesn’t understand. Some changes may have been made.")
+                : i18n("The earcup program stopped, or gave an answer that this page doesn’t understand.");
+        }
+        // Restoring can also fail after some changes, and then the message says so.
+        if (outcome.task === "restore" && !error.message.startsWith("nothing changed: ")) {
+            return i18n("Restoring wasn’t finished: %1", plain(error.message));
+        }
+        const known = ["not_connected", "connection_lost"].includes(error.kind);
+        const reason = known ? errorTitle(error.kind) + "." : plain(error.message.replace(/^(nothing changed|no backup made): /, ""));
+        switch (outcome.task) {
+        case "backup":
+            return i18n("No backup was made. %1", reason);
+        case "compare":
+            return i18n("The backup can’t be compared. %1", reason);
+        default:
+            return i18n("Nothing was changed. %1", reason);
+        }
+    }
     /// What went wrong with the last changes, a line for each. Empty if nothing did.
     function problems(outcome) {
-        const error = outcome.error;
-        if (error?.kind === "unreadable") {
-            return [i18n("The earcup program stopped, or gave an answer that this page doesn’t understand. Some changes may have been made.")];
-        }
-        if (error) {
-            const known = ["not_connected", "connection_lost"].includes(error.kind);
-            const reason = known ? errorTitle(error.kind) + "." : plain(error.message.replace(/^nothing changed: /, ""));
-            return [i18n("Nothing was changed. %1", reason)];
+        if (outcome.error) {
+            return [whyNothing(outcome)];
         }
         const list = (outcome.failed ?? []).map(whyNot);
         const left = (outcome.not_tried ?? []).map(entry => labels[entry.setting] ?? plain(entry.setting));
@@ -137,29 +156,43 @@ KCM.SimpleKCM {
             const names = left.filter((name, i) => left.indexOf(name) === i).join(", ");
             list.push(i18n("Not tried, because the connection was lost: %1.", names));
         }
-        if (list.length > 0 && outcome.applied.length > 0) {
+        if (list.length > 0 && (outcome.applied ?? outcome.restored).length > 0) {
             list.push(i18n("The other changes were made."));
         }
         return list;
+    }
+    /// What to say if nothing went wrong. Applied changes can be seen on the page.
+    function success(outcome) {
+        switch (outcome.task) {
+        case "backup":
+            return i18n("Saved a backup: %1", plain(outcome.file));
+        case "restore":
+            const left = outcome.differences.map(entry => plain(entry.setting));
+            return left.length === 0 ? i18n("All settings are as in the backup.")
+                : i18n("Restored, except for what earcup can’t set. Still different: %1.", left.join(", "));
+        default:
+            return "";
+        }
     }
 
     header: ColumnLayout {
         spacing: 0
         // Its close button sets `visible`, so that can't be a binding.
         Kirigami.InlineMessage {
-            id: failure
+            id: message
             Layout.fillWidth: true
             position: Kirigami.InlineMessage.Position.Header
-            type: Kirigami.MessageType.Error
             showCloseButton: true
             Connections {
                 target: page.earcup
                 function onOutcomeChanged() {
                     const problems = page.problems(page.earcup.outcome);
-                    if (problems.length > 0) {
-                        failure.text = problems.join("<br>");
+                    const text = problems.length > 0 ? problems.join("<br>") : page.success(page.earcup.outcome);
+                    if (text !== "") {
+                        message.type = problems.length > 0 ? Kirigami.MessageType.Error : Kirigami.MessageType.Positive;
+                        message.text = text;
                     }
-                    failure.visible = problems.length > 0;
+                    message.visible = text !== "";
                 }
             }
         }
@@ -178,8 +211,166 @@ KCM.SimpleKCM {
             icon.name: "view-refresh-symbolic"
             enabled: !page.earcup.busy
             onTriggered: page.earcup.read()
+        },
+        Kirigami.Action {
+            text: i18nc("@action:button", "Back Up")
+            icon.name: "document-save-symbolic"
+            enabled: page.isRead && !page.earcup.busy
+            onTriggered: page.earcup.backUp()
+        },
+        Kirigami.Action {
+            text: i18nc("@action:button", "Restore…")
+            icon.name: "document-revert-symbolic"
+            enabled: page.isRead && !page.earcup.busy
+            onTriggered: page.earcup.compare()
         }
     ]
+
+    Connections {
+        target: page.earcup
+        function onComparisonChanged() {
+            if (Object.keys(page.earcup.comparison).length > 0) {
+                dialog.open();
+            }
+        }
+    }
+
+    FileDialog {
+        id: files
+        title: i18nc("@title:window", "Choose a Backup")
+        nameFilters: [i18n("Backups (*.json)"), i18n("All files (*)")]
+        // Where earcup keeps them, and in `before-restore` what was there before a restore.
+        currentFolder: StandardPaths.writableLocation(StandardPaths.GenericStateLocation) + "/earcup/backups"
+        onAccepted: page.earcup.compare(selectedFile)
+    }
+
+    Kirigami.PromptDialog {
+        id: dialog
+
+        readonly property var comparison: page.earcup.comparison
+        readonly property var error: comparison.error
+        readonly property var differing: comparison.changes ?? []
+        readonly property var skipped: comparison.skipped ?? []
+        readonly property bool isOtherFirmware: comparison.firmware !== undefined && comparison.firmware !== page.status.firmware
+
+        function why() {
+            switch (error.kind) {
+            case "no_backup":
+                return i18n("Make one with Back Up, or choose a file.");
+            case "not_local":
+                return i18n("The file has to be on this computer.");
+            case "unreadable":
+                return i18n("The earcup program stopped, or gave an answer that this page doesn’t understand.");
+            default:
+                return error.message;
+            }
+        }
+        function made() {
+            const date = new Date(comparison.created);
+            return i18nc("model, date, time", "%1, %2, %3", page.status.model ?? "",
+                date.toLocaleDateString(Qt.locale(), Locale.LongFormat), date.toLocaleTimeString(Qt.locale(), Locale.ShortFormat));
+        }
+
+        title: error?.kind === "no_backup" ? i18n("There is no backup of these headphones yet")
+            : error ? i18n("This backup can’t be restored")
+            : differing.length > 0 ? i18n("Restore this backup?") : i18n("There is nothing to restore")
+        subtitle: error || comparison.created === undefined ? "" : made()
+        preferredWidth: Kirigami.Units.gridUnit * 26
+        // The levels of the equaliser make a long line.
+        maximumWidth: Kirigami.Units.gridUnit * 32
+        standardButtons: Kirigami.Dialog.NoButton
+        customFooterActions: [
+            Kirigami.Action {
+                text: i18nc("@action:button", "Other File…")
+                icon.name: "document-open-symbolic"
+                onTriggered: {
+                    dialog.close();
+                    files.open();
+                }
+            },
+            Kirigami.Action {
+                text: i18nc("@action:button", "Restore")
+                icon.name: "document-revert-symbolic"
+                visible: dialog.differing.length > 0
+                onTriggered: {
+                    dialog.close();
+                    page.earcup.restore();
+                }
+            },
+            Kirigami.Action {
+                text: dialog.differing.length > 0 ? i18nc("@action:button", "Cancel") : i18nc("@action:button", "Close")
+                icon.name: dialog.differing.length > 0 ? "dialog-cancel-symbolic" : "dialog-close-symbolic"
+                onTriggered: dialog.close()
+            }
+        ]
+
+        /// A setting in each row, in earcup's words.
+        component Rows: GridLayout {
+            id: rows
+            required property var entries
+            columns: 2
+            columnSpacing: Kirigami.Units.largeSpacing
+            Repeater {
+                model: [].concat(...rows.entries)
+                QQC2.Label {
+                    required property string modelData
+                    required property int index
+                    Layout.alignment: Qt.AlignTop
+                    Layout.fillWidth: index % 2 === 1
+                    text: modelData
+                    textFormat: Text.PlainText
+                    wrapMode: index % 2 === 1 ? Text.WordWrap : Text.NoWrap
+                }
+            }
+        }
+
+        ColumnLayout {
+            spacing: Kirigami.Units.smallSpacing
+            QQC2.Label {
+                Layout.fillWidth: true
+                visible: text !== ""
+                text: dialog.error ? dialog.why()
+                    : dialog.differing.length + dialog.skipped.length === 0 ? i18n("The headphones already have these settings.") : ""
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+            }
+            QQC2.Label {
+                visible: dialog.differing.length > 0
+                text: i18n("These settings change:")
+                font.bold: true
+            }
+            Rows {
+                visible: dialog.differing.length > 0
+                entries: dialog.differing.map(entry => [entry.setting, entry.before + " → " + entry.backup])
+            }
+            QQC2.Label {
+                visible: dialog.skipped.length > 0
+                text: i18n("These differ, but can’t be restored:")
+                font.bold: true
+            }
+            Rows {
+                visible: dialog.skipped.length > 0
+                entries: dialog.skipped.map(entry => [entry.setting, entry.reason])
+            }
+            Kirigami.InlineMessage {
+                Layout.fillWidth: true
+                type: Kirigami.MessageType.Warning
+                visible: text !== ""
+                text: [
+                    dialog.comparison.drops_connections ? i18n("The headphones drop all their Bluetooth connections for a few seconds.") : "",
+                    dialog.comparison.changes_codec ? i18n("This interrupts the sound and changes the codec.") : "",
+                    dialog.isOtherFirmware ? i18n("The backup is from firmware %1, and the headphones have %2 now.", page.plain(dialog.comparison.firmware ?? ""), page.plain(page.status.firmware ?? "")) : "",
+                    dialog.differing.length > 0 && Object.keys(page.changes).length > 0 ? i18n("What you changed on the page and didn’t apply is dropped.") : ""
+                ].filter(line => line !== "").join("<br>")
+            }
+            QQC2.Label {
+                Layout.fillWidth: true
+                visible: dialog.differing.length > 0
+                text: i18n("The settings of now are saved first, so this can be undone.")
+                wrapMode: Text.WordWrap
+            }
+        }
+    }
 
     component Heading: Kirigami.Separator {
         Kirigami.FormData.isSection: true
@@ -297,7 +488,18 @@ KCM.SimpleKCM {
             QQC2.BusyIndicator { visible: page.earcup.busy }
             QQC2.Label {
                 visible: page.earcup.busy
-                text: page.earcup.applying ? i18n("Applying…") : i18n("Reading…")
+                text: switch (page.earcup.task) {
+                case "apply":
+                    return i18n("Applying…");
+                case "backup":
+                    return i18n("Backing up…");
+                case "compare":
+                    return i18n("Comparing…");
+                case "restore":
+                    return i18n("Restoring…");
+                default:
+                    return i18n("Reading…");
+                }
             }
         }
 

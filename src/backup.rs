@@ -68,7 +68,8 @@ impl Backup {
         Ok(backup)
     }
 
-    /// Writes a new file and reads it back. Never replaces an existing one.
+    /// Writes a new file and reads it back. Never replaces an existing one, and leaves none behind
+    /// if it fails: a broken one would be in the way of every later change.
     pub fn save(&self, path: &Path) -> Result<()> {
         let cant = || format!("can't write the backup {}", path.display());
         let mut json = serde_json::to_string_pretty(self)?;
@@ -78,12 +79,20 @@ impl Backup {
             .create_new(true)
             .open(path)
             .with_context(cant)?;
-        file.write_all(json.as_bytes()).with_context(cant)?;
-        file.sync_all().with_context(cant)?;
-        if Self::load(path)? != *self {
-            bail!("the backup {} doesn't read back the same", path.display());
+        let mut write = || {
+            file.write_all(json.as_bytes()).with_context(cant)?;
+            file.sync_all().with_context(cant)?;
+            if Self::load(path)? != *self {
+                bail!("the backup {} doesn't read back the same", path.display());
+            }
+            Ok(())
+        };
+        let result = write();
+        if result.is_err() {
+            // The first error says more than one about this.
+            let _ = fs::remove_file(path);
         }
-        Ok(())
+        result
     }
 
     pub fn default_name(&self) -> String {

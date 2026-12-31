@@ -293,8 +293,8 @@ backup. It has no messages of its own, only those above.
    voice, noise button, equaliser, DSEE, Speak-to-Chat, pause when removed, touch panel, the phone's own voice
    assistant, voice guidance, connection priority, auto power off and multipoint.
 3. **Restore** from a backup, as in section 4. Done on the XM5.
-4. **KDE:** a page in System Settings, as in section 7. It reads and applies changes, also tried on the XM5.
-   Backup, restore and packaging are next.
+4. **KDE:** a page in System Settings, as in section 7. It reads, applies changes, backs up and
+   restores, all tried on the XM5. Packaging is next.
 
 ## 6. Open questions
 
@@ -380,7 +380,8 @@ everywhere: what is read can be sent back as it is.
      switch and its options are two messages.
    - Exit code 0: all is done. 1: something failed or wasn't tried, or the last reading failed. 2: nothing was changed.
 3. **What a restore would change:** `earcup restore [FILE] --dry-run`, with `drops_connections` and `changes_codec` in the
-   JSON. Exits with 1 if something differs, as `diff` does.
+   JSON, and when the backup was made (`created`, UTC) and with which `firmware`. Exits with 1 if something differs, as
+   `diff` does. `kde/tests/restore.json` is an example, and a test keeps it true.
 4. **Errors as JSON:** with `--json`, every error is also printed on stdout as `error`, with a `kind` and a `message`. Mistakes
    on the command line itself are text only.
 
@@ -405,14 +406,14 @@ messages (noise control, the equaliser) can be `not_sent` after its first messag
 
 | Part | What |
 |---|---|
-| Top | Model, firmware, battery, codec, refresh |
+| Top | Model, firmware, battery, codec |
 | Noise control | Mode; level and focus on voice, which only count in ambient sound mode; what the button does |
 | Equaliser | Preset; sliders, which only work for Manual and Custom |
 | Sound | DSEE, connection priority |
 | Speak-to-Chat | On or off, sensitivity, timeout |
 | Controls | Touch panel, voice assistant (the phone's own only), voice guidance |
 | Other | Pause when removed, auto power off, multipoint |
-| Backup | Make one; restore one, with the list of differences first |
+| Title bar | Refresh; back up; restore, with the list of differences first |
 
 - **Apply** writes only what the user changed, not all that is shown. **Reset** goes back to what was read. No Defaults
   button: Sony's defaults aren't known, and a factory reset is out.
@@ -445,11 +446,30 @@ difference from the backup after putting them back. The other settings, and fail
   voice, another preset drops changed levels, and the touch panel off drops a changed voice assistant.
 - The warning about the voice assistant isn't shown if that is none already.
 
+**Backup and restore** (built 2026-12-31). Tested with a fake `earcup`, and tried by hand on the XM5 with `just kde-run`: a
+backup, DSEE off, and restoring it. The new backup was the same as an older one of the same settings, the file in
+`before-restore` differed from it in DSEE only, and `earcup diff` found no difference afterwards. Restoring other settings
+from the page, and failures, were only tested with the fake one.
+
+- **Back Up** runs `earcup backup --json`, and says where the file is. It saves what the headphones have, not what was
+  changed on the page and isn't applied yet.
+- **Restore…** runs `earcup restore --dry-run --json`, which takes the newest backup, and shows the answer in a dialog: when
+  it was made, what changes, what differs but can't be restored, and whether the connection or the sound is interrupted.
+  Settings and values are in earcup's words, as in the terminal. **Other File…** compares another one, and starts in the
+  folder of the backups, where `before-restore` is too.
+- **Restore** in the dialog is the agreement, and runs `earcup restore --yes --json FILE`, with the file that was compared:
+  the newest may be another one by then. After it the page reads everything again.
+- Restoring drops what was changed on the page and isn't applied, and the dialog says so. Otherwise the page wouldn't show
+  what was restored.
+- Backing up and restoring go on when the page is closed, like applying. The tests fail if that is taken out.
+- `earcup` removes a backup that it couldn't finish, on a full disk for instance. Before, it stayed, and every later `set`,
+  `apply` and `restore` failed on it. Tried with a limit on the file size.
+
 **Packaging.** A second Arch package that depends on `earcup`, so that the command stays one static binary without Qt.
 system-config's `github` template installs a package from a commit and a folder of the repo, so a folder of its own is
 simplest. CI runs on Ubuntu 24.04, which has no Plasma 6, so the page is built and tested in an Arch container (tried in
 Docker, not on GitHub yet). earcup isn't in system-config yet either.
 
 **Steps:** the changes to earcup, with the fake headset (done); a mock-up (done, approved 2026-12-30); a page that only reads (done); applying
-(done); backup and restore; packaging.
+(done); backup and restore (done); packaging.
 Later, perhaps, a switch for noise control in the system tray, with the same commands.

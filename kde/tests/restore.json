@@ -1,0 +1,75 @@
+{
+  "changes": [
+    {
+      "backup": "noise cancelling, ambient sound",
+      "before": "noise cancelling, ambient sound, off",
+      "setting": "Noise button"
+    },
+    {
+      "backup": "on",
+      "before": "off",
+      "setting": "DSEE"
+    },
+    {
+      "backup": "off",
+      "before": "on",
+      "setting": "Speak-to-Chat"
+    },
+    {
+      "backup": "sensitivity auto, timeout standard",
+      "before": "sensitivity low, timeout never",
+      "setting": "Speak-to-Chat options"
+    },
+    {
+      "backup": "on",
+      "before": "off",
+      "setting": "Pause when removed"
+    },
+    {
+      "backup": "when taken off",
+      "before": "never",
+      "setting": "Auto power off"
+    },
+    {
+      "backup": "on",
+      "before": "off",
+      "setting": "Voice guidance"
+    },
+    {
+      "backup": "Manual (Clear Bass +10, 400 Hz +10, 1000 Hz +7, 2500 Hz 0, 6300 Hz +3, 16000 Hz +6)",
+      "before": "Bright (Clear Bass -1, 400 Hz 0, 1000 Hz +5, 2500 Hz +7, 6300 Hz +7, 16000 Hz +9)",
+      "setting": "Equaliser"
+    },
+    {
+      "backup": "noise cancelling (ambient level 20)",
+      "before": "off (ambient level 5, focus on voice)",
+      "setting": "Noise control"
+    },
+    {
+      "backup": "on",
+      "before": "off",
+      "setting": "Touch panel"
+    },
+    {
+      "backup": "the phone's own",
+      "before": "none",
+      "setting": "Voice assistant"
+    },
+    {
+      "backup": "sound quality",
+      "before": "stable connection",
+      "setting": "Connection priority"
+    },
+    {
+      "backup": "on",
+      "before": "off",
+      "setting": "Multipoint"
+    }
+  ],
+  "changes_codec": true,
+  "created": "2026-12-30T12:31:42Z",
+  "drops_connections": true,
+  "file": "/backups/one.json",
+  "firmware": "2.3.1",
+  "skipped": []
+}

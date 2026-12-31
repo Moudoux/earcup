@@ -175,8 +175,8 @@ The protocol notes and the design are in [docs/PLAN.md](docs/PLAN.md).
 
 Uses [just](https://github.com/casey/just). `just check` runs what CI runs: rustfmt, clippy, the tests and `cargo audit`.
 `just kde-test` builds and tests
-the page for KDE's System Settings in [kde/](kde/), which is being worked on: it shows and changes the settings, but has no
-backups yet, and isn't packaged. `just kde-run` opens it.
+the page for KDE's System Settings in [kde/](kde/), which is being worked on: it shows, changes, backs up and restores the
+settings, but isn't packaged yet. `just kde-run` opens it.
 The tests need no headphones: they talk to a fake one that gives the recorded answers of a real WH-1000XM5 and fails the
 test if it's sent anything but a question or a listed change.
 
