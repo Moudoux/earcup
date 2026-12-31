@@ -12,7 +12,8 @@ include(KDECMakeSettings)
 include(KDECompilerSettings NO_POLICY_SCOPE)
 
 find_package(Qt6 6.7 REQUIRED COMPONENTS Core Qml Quick)
-find_package(KF6 6.10 REQUIRED COMPONENTS CoreAddons I18n KCMUtils)
+# 6.16 has setSupportsInstantApply.
+find_package(KF6 6.16 REQUIRED COMPONENTS CoreAddons I18n KCMUtils)
 
 add_definitions(-DTRANSLATION_DOMAIN="kcm_earcup")
 

@@ -14,8 +14,15 @@ public:
         : KQuickConfigModule(parent, metaData)
         , m_earcup(new Earcup(this))
     {
-        // It only reads so far, so there is nothing to apply.
-        setButtons(NoAdditionalButton);
+        // No Default: Sony's defaults aren't known.
+        setButtons(Apply);
+        // The default is yes, but some changes interrupt the sound or drop the connection.
+        setSupportsInstantApply(false);
+        const auto update = [this] {
+            setNeedsSave(m_earcup->canApply());
+        };
+        connect(m_earcup, &Earcup::changed, this, update);
+        connect(m_earcup, &Earcup::changesChanged, this, update);
     }
 
     Earcup *earcup() const
@@ -23,10 +30,22 @@ public:
         return m_earcup;
     }
 
+    /// When the page is opened, and for Reset, which goes back to what was read.
     void load() override
     {
         KQuickConfigModule::load();
-        m_earcup->read();
+        if (m_earcup->isRead()) {
+            m_earcup->reset();
+        } else {
+            m_earcup->read();
+        }
+    }
+
+    /// For Apply, and for OK, which closes the page at once.
+    void save() override
+    {
+        KQuickConfigModule::save();
+        m_earcup->apply();
     }
 
 private:

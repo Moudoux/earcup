@@ -2,9 +2,53 @@
 
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QSet>
 #include <QStandardPaths>
 
+#include <algorithm>
+
 using namespace Qt::StringLiterals;
+
+namespace
+{
+/// A process that goes on after its page is gone. The destructor of `QProcess` kills it unless it
+/// isn't running, and a change shouldn't be stopped halfway.
+class Unstoppable : public QProcess
+{
+public:
+    using QProcess::QProcess;
+
+    ~Unstoppable() override
+    {
+        setProcessState(NotRunning);
+    }
+};
+
+/// An answer from before `options` can't be used either.
+bool isUsable(const QJsonObject &status)
+{
+    return status["settings"_L1].isObject() && status["options"_L1].isObject();
+}
+
+/// A setting by its path. Undefined if the headset hasn't got it.
+QJsonValue at(const QJsonObject &settings, const QString &path)
+{
+    QJsonValue value = settings;
+    const QStringList keys = path.split(u'.');
+    for (const QString &key : keys) {
+        if (value.isArray()) {
+            const QJsonArray bands = value.toArray();
+            const auto band = std::ranges::find_if(bands, [&key](const QJsonValue &band) {
+                return band["hz"_L1].toInt() == key.toInt();
+            });
+            value = band == bands.end() ? QJsonValue(QJsonValue::Undefined) : (*band)["level"_L1];
+        } else {
+            value = value[key];
+        }
+    }
+    return value;
+}
+}
 
 Earcup::Earcup(QObject *parent)
     : QObject(parent)
@@ -36,27 +80,106 @@ bool Earcup::isBusy() const
     return !m_process.isNull();
 }
 
+bool Earcup::isApplying() const
+{
+    return isBusy() && m_isApplying;
+}
+
+QJsonObject Earcup::changes() const
+{
+    return m_changes;
+}
+
+QJsonObject Earcup::outcome() const
+{
+    return m_outcome;
+}
+
+bool Earcup::isRead() const
+{
+    return !m_status.isEmpty();
+}
+
+bool Earcup::canApply() const
+{
+    return isRead() && !isBusy() && !m_changes.isEmpty();
+}
+
 void Earcup::read()
 {
     if (isBusy()) {
         return;
     }
-    const QString program = QStandardPaths::findExecutable(u"earcup"_s);
-    if (program.isEmpty()) {
-        fail(u"not_installed"_s, QString());
+    setOutcome({});
+    startReading();
+}
+
+void Earcup::choose(const QString &device)
+{
+    m_device = device;
+    read();
+}
+
+void Earcup::change(const QString &path, const QJsonValue &wanted)
+{
+    if (!isRead() || isBusy()) {
         return;
     }
+    m_changesFor = m_status.value("device"_L1).toString();
+    m_changes[path] = wanted;
+    dropImpossibleChanges();
+    Q_EMIT changesChanged();
+}
+
+void Earcup::reset()
+{
+    if (isBusy()) {
+        return;
+    }
+    m_changes = {};
+    setOutcome({});
+    Q_EMIT changesChanged();
+}
+
+void Earcup::apply()
+{
+    if (!canApply()) {
+        return;
+    }
+    setOutcome({});
+    m_isApplying = true;
+    const QStringList arguments{u"apply"_s, u"--json"_s, u"--device"_s, m_changesFor};
+    const QByteArray input = QJsonDocument(request()).toJson(QJsonDocument::Compact);
+    start(new Unstoppable(this), arguments, input, [this](const QByteArray &output) {
+        finishApplying(output);
+    });
+}
+
+void Earcup::startReading()
+{
+    m_isApplying = false;
     QStringList arguments{u"status"_s, u"--json"_s};
     if (!m_device.isEmpty()) {
         arguments << u"--device"_s << m_device;
     }
-
     // Reading may be stopped halfway, which is what QProcess does when the page is closed.
-    auto process = new QProcess(this);
+    start(new QProcess(this), arguments, {}, [this](const QByteArray &output) {
+        finishReading(output);
+    });
+}
+
+void Earcup::start(QProcess *process, const QStringList &arguments, const QByteArray &input, const Finish &finish)
+{
+    const QString program = QStandardPaths::findExecutable(u"earcup"_s);
+    if (program.isEmpty()) {
+        delete process;
+        fail(u"not_installed"_s, QString());
+        return;
+    }
     m_process = process;
     // Errors are in the JSON too.
     process->setStandardErrorFile(QProcess::nullDevice());
-    connect(process, &QProcess::finished, this, [this, process] {
+    connect(process, &QProcess::finished, this, [this, process, finish] {
         const QByteArray output = process->readAllStandardOutput();
         process->deleteLater();
         m_process.clear();
@@ -70,17 +193,15 @@ void Earcup::read()
             fail(u"not_installed"_s, process->errorString());
         }
     });
-    process->start(program, arguments, QIODevice::ReadOnly);
+    process->start(program, arguments);
+    process->write(input);
+    process->closeWriteChannel();
+    // Otherwise it's only written when the event loop gets to it, and with OK the page is gone by then.
+    while (process->bytesToWrite() > 0 && process->waitForBytesWritten(5000)) { }
     Q_EMIT changed();
 }
 
-void Earcup::choose(const QString &device)
-{
-    m_device = device;
-    read();
-}
-
-void Earcup::finish(const QByteArray &output)
+void Earcup::finishReading(const QByteArray &output)
 {
     const QJsonObject answer = QJsonDocument::fromJson(output).object();
     const QJsonObject error = answer["error"_L1].toObject();
@@ -95,16 +216,57 @@ void Earcup::finish(const QByteArray &output)
         fail(error["kind"_L1].toString(), error["message"_L1].toString());
         return;
     }
-    // An earcup from before `options` can't be used either.
-    if (!answer["settings"_L1].isObject() || !answer["options"_L1].isObject()) {
+    if (!isUsable(answer)) {
         fail(u"unreadable"_s, QString());
         return;
     }
-    m_status = answer;
+    show(answer);
+}
+
+void Earcup::finishApplying(const QByteArray &output)
+{
+    QJsonObject report = QJsonDocument::fromJson(output).object();
+    const QJsonObject status = report.take("status"_L1).toObject();
+    if (report.value("applied"_L1).isArray()) {
+        QSet<QString> unfinished;
+        for (const auto list : {"failed"_L1, "not_tried"_L1}) {
+            const QJsonArray settings = report.value(list).toArray();
+            for (const QJsonValue &setting : settings) {
+                unfinished << setting["setting"_L1].toString();
+            }
+        }
+        const QStringList paths = m_changes.keys();
+        for (const QString &path : paths) {
+            if (!unfinished.contains(path.section(u'.', 0, 0))) {
+                m_changes.remove(path);
+            }
+        }
+    } else if (!report.value("error"_L1).isObject()) {
+        // It may have made some of them. The next reading tells which.
+        report = {{u"error"_s, QJsonObject{{u"kind"_s, u"unreadable"_s}}}};
+    }
+    setOutcome(report);
+    if (isUsable(status)) {
+        show(status);
+    } else {
+        startReading();
+        Q_EMIT changesChanged();
+    }
+}
+
+/// Takes a new reading. What was changed and is that way now, isn't a change any more.
+void Earcup::show(const QJsonObject &status)
+{
+    m_status = status;
     m_errorKind.clear();
     m_errorMessage.clear();
     m_devices.clear();
+    if (m_changesFor != m_status.value("device"_L1).toString()) {
+        m_changes = {};
+    }
+    dropImpossibleChanges();
     Q_EMIT changed();
+    Q_EMIT changesChanged();
 }
 
 void Earcup::fail(const QString &kind, const QString &message)
@@ -113,6 +275,74 @@ void Earcup::fail(const QString &kind, const QString &message)
     m_errorKind = kind;
     m_errorMessage = message;
     Q_EMIT changed();
+}
+
+void Earcup::setOutcome(const QJsonObject &outcome)
+{
+    if (m_outcome != outcome) {
+        m_outcome = outcome;
+        Q_EMIT outcomeChanged();
+    }
+}
+
+/// Drops what is no change, and what `earcup apply` would refuse because of another setting.
+void Earcup::dropImpossibleChanges()
+{
+    const QJsonObject settings = m_status.value("settings"_L1).toObject();
+    const auto drop = [this](const auto &isDropped) {
+        const QStringList paths = m_changes.keys();
+        for (const QString &path : paths) {
+            if (isDropped(path)) {
+                m_changes.remove(path);
+            }
+        }
+    };
+    const auto wanted = [this, &settings](const QString &path) {
+        return m_changes.contains(path) ? m_changes.value(path) : at(settings, path);
+    };
+
+    drop([this, &settings](const QString &path) {
+        const QJsonValue now = at(settings, path);
+        return now.isUndefined() || now == m_changes.value(path);
+    });
+    if (wanted(u"noise_control.mode"_s) != "ambient sound"_L1) {
+        m_changes.remove("noise_control.ambient_level"_L1);
+        m_changes.remove("noise_control.focus_on_voice"_L1);
+    }
+    // The headset only tells the levels of the preset in use.
+    const QJsonArray withLevels = m_status.value("options"_L1)["equalizer"_L1]["presets_with_levels"_L1].toArray();
+    if (m_changes.contains("equalizer.preset"_L1) || !withLevels.contains(at(settings, u"equalizer.preset"_s))) {
+        drop([](const QString &path) {
+            return path == "equalizer.clear_bass"_L1 || path.startsWith("equalizer.bands."_L1);
+        });
+    }
+    // Switching the panel off sets it to none.
+    if (wanted(u"touch_panel"_s) == false) {
+        m_changes.remove("voice_assistant"_L1);
+    }
+}
+
+/// The changes in the shape of `settings`, which is what `earcup apply` takes.
+QJsonObject Earcup::request() const
+{
+    QJsonObject request;
+    for (auto change = m_changes.begin(); change != m_changes.end(); ++change) {
+        const QStringList keys = change.key().split(u'.');
+        if (keys.size() == 1) {
+            request[keys[0]] = change.value();
+            continue;
+        }
+        QJsonObject group = request.value(keys[0]).toObject();
+        if (keys[1] == "bands"_L1) {
+            QJsonArray bands = group.value("bands"_L1).toArray();
+            bands << QJsonObject{{u"hz"_s, keys[2].toInt()}, {u"level"_s, change.value()}};
+            group["bands"_L1] = bands;
+        } else {
+            group[keys[1]] = change.value();
+        }
+        request[keys[0]] = group;
+    }
+    return request;
 }
 
 #include "moc_earcup.cpp"

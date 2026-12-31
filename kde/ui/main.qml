@@ -1,5 +1,6 @@
 // The page. What it shows is `earcup status --json`: a setting that isn't in `settings` isn't
-// shown, and one that isn't in `options` can't be changed.
+// shown, and one that isn't in `options` can't be changed. What the user picks goes to
+// `earcup.change`, and is only sent with Apply.
 import QtQuick
 import QtQuick.Controls as QQC2
 import QtQuick.Layouts
@@ -12,11 +13,21 @@ KCM.SimpleKCM {
     readonly property var earcup: kcm.earcup
     readonly property var status: earcup.status
     readonly property bool isRead: status.settings !== undefined
+    readonly property var changes: earcup.changes
     readonly property var equalizer: now("equalizer")
+    readonly property bool isAmbient: wanted("noise_control.mode") === "ambient sound"
+    /// The headset only tells the levels of the preset in use.
+    readonly property bool isOtherPreset: "equalizer.preset" in changes
+    readonly property bool hasLevels: (options("equalizer.presets_with_levels") ?? []).includes(wanted("equalizer.preset"))
 
-    /// A setting by its path, such as "noise_control.mode". Undefined if the headset hasn't got it.
+    /// A setting as it was read, by its path, such as "noise_control.mode". Undefined if the headset
+    /// hasn't got it.
     function now(path) {
         return path.split(".").reduce((all, key) => all?.[key], status.settings);
+    }
+    /// The same, as the user wants it.
+    function wanted(path) {
+        return path in changes ? changes[path] : now(path);
     }
     function has(path) {
         return now(path) !== undefined;
@@ -45,6 +56,122 @@ KCM.SimpleKCM {
         "none": i18n("None")
     })
 
+    /// What the settings are called in messages.
+    readonly property var labels: ({
+        "noise_control": i18n("Noise control"),
+        "noise_button": i18n("The noise control button"),
+        "equalizer": i18n("The equaliser"),
+        "dsee": i18n("DSEE"),
+        "connection_priority": i18n("Sound quality or stable connection"),
+        "speak_to_chat": i18n("Speak-to-Chat"),
+        "touch_panel": i18n("Touch controls"),
+        "voice_assistant": i18n("The voice assistant"),
+        "voice_guidance": i18n("Spoken messages"),
+        "pause_when_removed": i18n("Pausing when you take them off"),
+        "auto_power_off": i18n("Switching off"),
+        "multipoint": i18n("Two devices at once")
+    })
+
+    function warnings() {
+        const list = [];
+        if ("multipoint" in changes) {
+            list.push(i18n("The headphones drop all their Bluetooth connections to change whether they stay connected to two devices. They come back by themselves after a few seconds."));
+        }
+        if ("connection_priority" in changes) {
+            list.push(i18n("Changing what to prefer on a poor connection interrupts the sound and changes the codec."));
+        }
+        if (changes["touch_panel"] === false && now("voice_assistant") !== "none") {
+            list.push(i18n("Switching the touch controls off also sets the voice assistant to none. Switching them on again doesn’t bring it back."));
+        }
+        return list;
+    }
+
+    function errorTitle(kind) {
+        switch (kind) {
+        case "not_connected":
+            return i18n("No headphones connected");
+        case "several_connected":
+            return i18n("Several headphones are connected");
+        case "unsupported":
+            return i18n("These headphones aren’t supported");
+        case "connection_lost":
+            return i18n("The headphones don’t answer");
+        case "not_installed":
+            return i18n("The earcup program isn’t installed");
+        default:
+            return i18n("The settings can’t be read");
+        }
+    }
+    /// The messages below are rich text.
+    function plain(text) {
+        return text.replace(/&/g, "&amp;").replace(/</g, "&lt;");
+    }
+    function whyNot(entry) {
+        const label = labels[entry.setting] ?? plain(entry.setting);
+        switch (entry.error.kind) {
+        case "not_kept":
+            return i18n("%1: the headphones didn’t keep the change.", label);
+        case "question":
+            return i18n("%1: the headphones asked something that earcup doesn’t say yes to.", label);
+        case "unsure":
+            return i18n("%1: the headphones stopped answering, so the change may or may not have been made.", label);
+        default:
+            return i18n("%1: the change failed. %2", label, plain(entry.error.message));
+        }
+    }
+    /// What went wrong with the last changes, a line for each. Empty if nothing did.
+    function problems(outcome) {
+        const error = outcome.error;
+        if (error?.kind === "unreadable") {
+            return [i18n("The earcup program stopped, or gave an answer that this page doesn’t understand. Some changes may have been made.")];
+        }
+        if (error) {
+            const known = ["not_connected", "connection_lost"].includes(error.kind);
+            const reason = known ? errorTitle(error.kind) + "." : plain(error.message.replace(/^nothing changed: /, ""));
+            return [i18n("Nothing was changed. %1", reason)];
+        }
+        const list = (outcome.failed ?? []).map(whyNot);
+        const left = (outcome.not_tried ?? []).map(entry => labels[entry.setting] ?? plain(entry.setting));
+        if (left.length > 0) {
+            // Speak-to-Chat can be in there twice.
+            const names = left.filter((name, i) => left.indexOf(name) === i).join(", ");
+            list.push(i18n("Not tried, because the connection was lost: %1.", names));
+        }
+        if (list.length > 0 && outcome.applied.length > 0) {
+            list.push(i18n("The other changes were made."));
+        }
+        return list;
+    }
+
+    header: ColumnLayout {
+        spacing: 0
+        // Its close button sets `visible`, so that can't be a binding.
+        Kirigami.InlineMessage {
+            id: failure
+            Layout.fillWidth: true
+            position: Kirigami.InlineMessage.Position.Header
+            type: Kirigami.MessageType.Error
+            showCloseButton: true
+            Connections {
+                target: page.earcup
+                function onOutcomeChanged() {
+                    const problems = page.problems(page.earcup.outcome);
+                    if (problems.length > 0) {
+                        failure.text = problems.join("<br>");
+                    }
+                    failure.visible = problems.length > 0;
+                }
+            }
+        }
+        Kirigami.InlineMessage {
+            Layout.fillWidth: true
+            position: Kirigami.InlineMessage.Position.Header
+            type: Kirigami.MessageType.Warning
+            visible: page.isRead && !page.earcup.busy && page.warnings().length > 0
+            text: page.warnings().join("<br>")
+        }
+    }
+
     actions: [
         Kirigami.Action {
             text: i18nc("@action:button", "Refresh")
@@ -60,27 +187,40 @@ KCM.SimpleKCM {
     component Check: QQC2.CheckBox {
         required property string path
         visible: page.has(path)
-        checked: page.now(path) ?? false
+        enabled: page.options(path) !== undefined
+        checked: page.wanted(path) ?? false
+        onToggled: page.earcup.change(path, checked)
     }
     component Pick: QQC2.RadioButton {
         required property string path
         required property string is
-        checked: page.now(path) === is
+        enabled: page.options(path)?.includes(is) ?? false
+        checked: page.wanted(path) === is
+        onToggled: page.earcup.change(path, is)
     }
     component Choice: QQC2.ComboBox {
         required property string path
-        readonly property var value: page.now(path)
         /// The value it has now may be one that can't be chosen.
         readonly property var values: {
+            const now = page.now(path);
             const offered = page.options(path) ?? [];
-            return offered.includes(value) || value === undefined ? offered : [value, ...offered];
+            return offered.includes(now) || now === undefined ? offered : [now, ...offered];
         }
         /// For words that mean something else elsewhere.
         property var ownNames: ({})
         visible: page.has(path)
+        enabled: page.options(path) !== undefined
         model: values.map(value => ownNames[value] ?? page.names[value] ?? value)
-        currentIndex: values.indexOf(value)
+        currentIndex: values.indexOf(page.wanted(path))
+        onActivated: index => page.earcup.change(path, values[index])
         implicitWidth: Kirigami.Units.gridUnit * 15
+    }
+    component Hint: QQC2.Label {
+        Layout.fillWidth: true
+        Layout.maximumWidth: Kirigami.Units.gridUnit * 22
+        wrapMode: Text.WordWrap
+        font: Kirigami.Theme.smallFont
+        opacity: 0.75
     }
 
     Kirigami.PlaceholderMessage {
@@ -88,20 +228,7 @@ KCM.SimpleKCM {
         width: parent.width - Kirigami.Units.gridUnit * 4
         visible: !page.isRead && !page.earcup.busy && page.earcup.errorKind !== ""
         icon.name: "audio-headphones"
-        text: switch (page.earcup.errorKind) {
-        case "not_connected":
-            return i18n("No headphones connected");
-        case "several_connected":
-            return i18n("Several headphones are connected");
-        case "unsupported":
-            return i18n("These headphones aren’t supported");
-        case "connection_lost":
-            return i18n("The headphones don’t answer");
-        case "not_installed":
-            return i18n("The earcup program isn’t installed");
-        default:
-            return i18n("The settings can’t be read");
-        }
+        text: page.errorTitle(page.earcup.errorKind)
         explanation: switch (page.earcup.errorKind) {
         case "not_connected":
             return i18n("Connect your Sony headphones on the Bluetooth page, then refresh.");
@@ -167,12 +294,16 @@ KCM.SimpleKCM {
                     opacity: 0.75
                 }
             }
+            QQC2.BusyIndicator { visible: page.earcup.busy }
+            QQC2.Label {
+                visible: page.earcup.busy
+                text: page.earcup.applying ? i18n("Applying…") : i18n("Reading…")
+            }
         }
 
         Kirigami.FormLayout {
             Layout.fillWidth: true
-            // Nothing can be changed here yet.
-            enabled: false
+            enabled: !page.earcup.busy
 
             Heading {
                 Kirigami.FormData.label: i18nc("@title:group", "Noise control")
@@ -190,18 +321,24 @@ KCM.SimpleKCM {
             RowLayout {
                 Kirigami.FormData.label: i18n("Ambient sound level:")
                 visible: page.has("noise_control")
+                enabled: page.isAmbient && page.options("noise_control.ambient_level") !== undefined
                 QQC2.Slider {
                     readonly property var range: page.options("noise_control.ambient_level")
                     from: range?.min ?? 1
                     to: range?.max ?? 20
                     stepSize: 1
                     snapMode: QQC2.Slider.SnapAlways
-                    value: page.now("noise_control.ambient_level") ?? from
+                    value: page.wanted("noise_control.ambient_level") ?? from
+                    onMoved: page.earcup.change("noise_control.ambient_level", Math.round(value))
                     Layout.preferredWidth: Kirigami.Units.gridUnit * 13
                 }
-                QQC2.Label { text: page.now("noise_control.ambient_level") ?? "" }
+                QQC2.Label { text: page.wanted("noise_control.ambient_level") ?? "" }
             }
-            Check { path: "noise_control.focus_on_voice"; text: i18n("Let voices through more") }
+            Check {
+                path: "noise_control.focus_on_voice"
+                enabled: page.isAmbient && page.options(path) !== undefined
+                text: i18n("Let voices through more")
+            }
             Choice {
                 Kirigami.FormData.label: i18n("The button switches between:")
                 path: "noise_button"
@@ -217,16 +354,18 @@ KCM.SimpleKCM {
             }
             RowLayout {
                 visible: page.has("equalizer")
+                enabled: page.hasLevels && !page.isOtherPreset
                 spacing: 0
                 Repeater {
                     model: {
                         const bass = page.equalizer?.clear_bass;
                         const range = page.options("equalizer.clear_bass");
                         const first = bass === undefined ? []
-                            : [{name: i18n("Clear Bass"), level: bass, range: range}];
+                            : [{name: i18n("Clear Bass"), path: "equalizer.clear_bass", level: bass, range: range}];
                         const ranges = page.options("equalizer.bands") ?? [];
                         return first.concat((page.equalizer?.bands ?? []).map(band => ({
                             name: band.hz < 1000 ? i18n("%1 Hz", band.hz) : i18n("%1 kHz", band.hz / 1000),
+                            path: "equalizer.bands." + band.hz,
                             level: band.level,
                             range: ranges.find(range => range.hz === band.hz)
                         })));
@@ -234,10 +373,11 @@ KCM.SimpleKCM {
                     ColumnLayout {
                         id: band
                         required property var modelData
+                        readonly property int level: page.changes[modelData.path] ?? modelData.level
                         Layout.preferredWidth: Kirigami.Units.gridUnit * 4
                         QQC2.Label {
                             Layout.alignment: Qt.AlignHCenter
-                            text: page.signed(band.modelData.level)
+                            text: page.isOtherPreset ? "–" : page.signed(band.level)
                         }
                         QQC2.Slider {
                             Layout.alignment: Qt.AlignHCenter
@@ -247,7 +387,8 @@ KCM.SimpleKCM {
                             to: band.modelData.range?.max ?? 10
                             stepSize: 1
                             snapMode: QQC2.Slider.SnapAlways
-                            value: band.modelData.level
+                            value: page.isOtherPreset ? 0 : band.level
+                            onMoved: page.earcup.change(band.modelData.path, Math.round(value))
                             Accessible.name: band.modelData.name
                         }
                         QQC2.Label {
@@ -257,6 +398,12 @@ KCM.SimpleKCM {
                         }
                     }
                 }
+            }
+            Hint {
+                visible: page.has("equalizer") && (page.isOtherPreset || !page.hasLevels)
+                text: page.hasLevels
+                    ? i18n("The headphones only tell the levels of the preset in use. Apply to see and change those of %1.", page.wanted("equalizer.preset"))
+                    : i18n("The levels of this preset are fixed. Those of Manual and Custom can be changed.")
             }
 
             Heading {
@@ -296,6 +443,8 @@ KCM.SimpleKCM {
             Choice {
                 Kirigami.FormData.label: i18n("Voice assistant:")
                 path: "voice_assistant"
+                // Switching the touch controls off sets it to none.
+                enabled: page.wanted("touch_panel") !== false && page.options(path) !== undefined
             }
             Check { path: "voice_guidance"; text: i18n("Spoken messages") }
 

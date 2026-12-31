@@ -293,8 +293,8 @@ backup. It has no messages of its own, only those above.
    voice, noise button, equaliser, DSEE, Speak-to-Chat, pause when removed, touch panel, the phone's own voice
    assistant, voice guidance, connection priority, auto power off and multipoint.
 3. **Restore** from a backup, as in section 4. Done on the XM5.
-4. **KDE:** a page in System Settings, as in section 7. What earcup needed first is done, and
-   the page only reads so far.
+4. **KDE:** a page in System Settings, as in section 7. It reads and applies changes, also tried on the XM5.
+   Backup, restore and packaging are next.
 
 ## 6. Open questions
 
@@ -317,7 +317,7 @@ backup. It has no messages of its own, only those above.
 ## 7. KDE
 
 A page of its own in System Settings (a KCM) where every setting that earcup can change can be changed, with KDE's Apply
-and Reset buttons (decided 2026-12-30). It's in `kde/`, and only reads so far.
+and Reset buttons (decided 2026-12-30). It's in `kde/`.
 
 **What KDE offers** (source: Plasma 6.8.4 and KCMUtils 6.33 as installed on 2026-12-30).
 
@@ -333,6 +333,11 @@ and Reset buttons (decided 2026-12-30). It's in `kde/`, and only reads so far.
 - **Apply** calls `save()` and then `setNeedsSave(false)` at once, whatever `save()` is still doing (source:
   `src/kcmoduleqml.cpp`). **Reset** calls `load()`, and so does opening the page. **OK**, in `kcmshell6`, saves and closes in
   the same moment (source: `src/kcmultidialog.cpp`).
+- **Leaving with changes,** by closing the window or choosing another page, makes System Settings ask whether to apply or
+  discard them, which are `save()` and `load()` (source: `app/ModuleView.cpp`, `resolveChanges`).
+- **Instant apply:** `supportsInstantApply` is true unless a module says otherwise, since KCMUtils 6.16. Nothing in System
+  Settings 6.8.4 or KCMUtils 6.33 looks at it yet (source), but the page sets it to false, because some changes drop the
+  connection. That is why it needs 6.16.
 - The module belongs to the window, and is destroyed with it, not when another page is chosen.
 
 **Shape.** The page knows nothing about the protocol. It runs the `earcup` program and reads its JSON, so the closed lists,
@@ -420,23 +425,31 @@ messages (noise control, the equaliser) can be `not_sent` after its first messag
   the levels of the active one.
 - **States to show:** no headphones, several (`--device`), busy, a change that failed, and `earcup` not installed.
 
-**Applying, the next step** (designed, not built). `kde/earcup.cpp` runs the program, `kde/module.cpp` is the module,
-`kde/ui/main.qml` the page, whose form is switched off as a whole until then.
+**Applying** (built 2026-12-31). `kde/earcup.cpp` runs the program and holds the changes, `kde/module.cpp` is the module,
+`kde/ui/main.qml` the page. Tested with a fake `earcup`, and tried by hand on the XM5 with `just kde-run`: DSEE, the noise
+control mode and the ambient level with Apply, and DSEE with OK, which closes the window at once. `earcup diff` found no
+difference from the backup after putting them back. The other settings, and failures, were only tested with the fake one.
 
 - `save()` writes only what was changed as JSON to `earcup apply --json --device ADDRESS`, with the address of the reading
-  that is shown. The input is written and closed before `save()` returns, and the process is left running if the page goes.
-- KDE sets `needsSave` to false right after `save()`. What failed or wasn't tried stays changed on the page, so set it
-  again when the answer is there.
+  that is shown. The input is written and closed before `save()` returns: `waitForBytesWritten` does it without the event
+  loop. The process is left running if the page goes. The tests close the page right after `save()` and halfway, and fail
+  if either part is taken out.
+- `needsSave` is true while something is changed, the settings are read and nothing is running. So it's false after
+  `save()`, as KDE sets it too, and true again when the answer is there and something failed.
 - `load()` reads the first time, and after that only drops what was changed, because Reset goes back to what was read.
-  Refresh reads again. So `load()` in `kde/module.cpp`, which always reads now, has to change.
-- The answer's `status` replaces what is shown. If it is `null`, read again.
-- The mock-up had the rules for what depends on what: picking another mode drops a changed level and focus on voice,
-  another preset drops changed levels, and switching the touch panel off drops a changed voice assistant.
+  Refresh reads again, and keeps what was changed.
+- The answer's `status` replaces what is shown. If there is none, also because `earcup` failed as a whole, it reads again.
+- **What stays changed** is what failed or wasn't tried, unless the new reading says that it is that way now. It also stays
+  while the headphones are gone, and is dropped if others come in their place.
+- **What depends on what** is in `dropImpossibleChanges`: another mode than ambient sound drops a changed level and focus on
+  voice, another preset drops changed levels, and the touch panel off drops a changed voice assistant.
+- The warning about the voice assistant isn't shown if that is none already.
 
 **Packaging.** A second Arch package that depends on `earcup`, so that the command stays one static binary without Qt.
 system-config's `github` template installs a package from a commit and a folder of the repo, so a folder of its own is
 simplest. CI runs on Ubuntu 24.04, which has no Plasma 6, so the page is built and tested in an Arch container (tried in
 Docker, not on GitHub yet). earcup isn't in system-config yet either.
 
-**Steps:** the changes to earcup, with the fake headset (done); a mock-up (done, approved 2026-12-30); a page that only reads (done); applying; backup and restore; packaging.
+**Steps:** the changes to earcup, with the fake headset (done); a mock-up (done, approved 2026-12-30); a page that only reads (done); applying
+(done); backup and restore; packaging.
 Later, perhaps, a switch for noise control in the system tray, with the same commands.

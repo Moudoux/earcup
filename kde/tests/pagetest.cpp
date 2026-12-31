@@ -9,6 +9,8 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QMap>
+#include <QQmlListReference>
 #include <QQuickItem>
 #include <QQuickWidget>
 #include <QTemporaryDir>
@@ -40,7 +42,9 @@ private Q_SLOTS:
         // A TypeError in the QML is only a warning.
         QTest::failOnWarning(QRegularExpression(u"TypeError|ReferenceError|Unable to assign|Cannot"_s));
         qputenv("PATH", QByteArray(m_folder.path().toUtf8() + ":" + m_path));
-        QFile::remove(m_folder.filePath(u"arguments"_s));
+        for (const auto name : {"arguments"_L1, "input"_L1, "finished"_L1}) {
+            QFile::remove(m_folder.filePath(name));
+        }
     }
 
     void cleanup()
@@ -165,16 +169,401 @@ private Q_SLOTS:
         QVERIFY(timer.elapsed() < 5000);
     }
 
+    void sendsOnlyWhatChanged()
+    {
+        openWith(m_status);
+        QVERIFY(!m_module->needsSave());
+        QVERIFY(m_module->buttons() == KCModule::Apply);
+        press(u"Improve compressed music (DSEE)"_s);
+        press(u"Ambient sound"_s);
+        QTRY_VERIFY(m_module->needsSave());
+        QTRY_VERIFY(isEnabled(u"Let voices through more"_s));
+        press(slider(0), Qt::Key_Left, 8);
+        press(list(1), Qt::Key_Down);
+        press(list(2), Qt::Key_Down);
+        QTRY_VERIFY(shows(u"12"_s));
+        picture(u"changed"_s);
+        QCOMPARE(commands(), QStringList{u"status --json"_s});
+
+        const QJsonObject wanted{
+            {u"dsee"_s, false},
+            {u"noise_control"_s, QJsonObject{{u"mode"_s, u"ambient sound"_s}, {u"ambient_level"_s, 12}}},
+            {u"equalizer"_s, QJsonObject{{u"preset"_s, u"Custom 1"_s}}},
+            {u"speak_to_chat"_s, QJsonObject{{u"sensitivity"_s, u"high"_s}}},
+        };
+        QJsonObject after = with(u"dsee"_s, false);
+        after = with(u"noise_control"_s,
+                     QJsonObject{{u"mode"_s, u"ambient sound"_s}, {u"ambient_level"_s, 12}, {u"focus_on_voice"_s, false}},
+                     after);
+        answerApply(report({u"dsee"_s, u"noise_control"_s, u"equalizer"_s, u"speak_to_chat"_s}, {}, {}, after), 0, 1);
+        m_module->save();
+        QVERIFY(!m_module->needsSave());
+        // All of it is there before the event loop runs again.
+        QTRY_VERIFY(shows(u"Applying…"_s));
+        QVERIFY(!isEnabled(u"Improve compressed music (DSEE)"_s));
+        QVERIFY(!isChecked(u"Improve compressed music (DSEE)"_s));
+        picture(u"applying"_s);
+        QTRY_VERIFY(!shows(u"Applying…"_s));
+        QCOMPARE(input(), wanted);
+        QCOMPARE(commands(), (QStringList{u"status --json"_s, u"apply --json --device AA:BB:CC:DD:EE:FF"_s}));
+        QVERIFY(!m_module->needsSave());
+        QVERIFY(isChecked(u"Ambient sound"_s));
+        QVERIFY(!isChecked(u"Improve compressed music (DSEE)"_s));
+        // The page shows what was read, not what was asked for.
+        QCOMPARE(chosen()[1], u"Manual"_s);
+        QCOMPARE(chosen()[2], u"Automatic"_s);
+    }
+
+    void sendsTheLevelsOfBands()
+    {
+        openWith(m_status);
+        press(slider(1), Qt::Key_Down);
+        press(slider(2), Qt::Key_Down, 2);
+        press(slider(3), Qt::Key_Up);
+        QTRY_VERIFY(m_module->needsSave());
+        answerApply(report({u"equalizer"_s}, {}, {}, m_status));
+        m_module->save();
+        QTRY_COMPARE(commands().size(), 2);
+        QTRY_VERIFY(!shows(u"Applying…"_s));
+        const QJsonArray bands{QJsonObject{{u"hz"_s, 1000}, {u"level"_s, 8}}, QJsonObject{{u"hz"_s, 400}, {u"level"_s, 8}}};
+        QCOMPARE(input(), (QJsonObject{{u"equalizer"_s, QJsonObject{{u"clear_bass"_s, 9}, {u"bands"_s, bands}}}}));
+    }
+
+    /// Dragging changes the setting at every step, and the slider has to stay the same one.
+    void aLevelCanBeDragged()
+    {
+        openWith(m_status);
+        QQuickItem *const bass = slider(1);
+        const auto view = m_module->widget()->findChild<QQuickWidget *>();
+        reveal(bass);
+        const auto handle = bass->property("handle").value<QQuickItem *>();
+        const QPoint from = handle->mapToScene(QPointF(handle->width() / 2, handle->height() / 2)).toPoint();
+        QTest::mousePress(view, Qt::LeftButton, {}, from);
+        for (int step = 1; step <= 6; ++step) {
+            QTest::mouseMove(view, from + QPoint(0, step * 10));
+            QCoreApplication::processEvents();
+        }
+        QTest::mouseRelease(view, Qt::LeftButton, {}, from + QPoint(0, 60));
+        QCOMPARE(slider(1), bass);
+        QTRY_VERIFY(m_module->needsSave());
+        QVERIFY(bass->property("value").toInt() < 8);
+    }
+
+    void resetGoesBackToWhatWasRead()
+    {
+        openWith(m_status);
+        press(u"Improve compressed music (DSEE)"_s);
+        press(u"Off"_s);
+        press(list(1), Qt::Key_Down);
+        QTRY_VERIFY(m_module->needsSave());
+        QTRY_VERIFY(!isChecked(u"Noise cancelling"_s));
+        m_module->load();
+        QTRY_VERIFY(isChecked(u"Noise cancelling"_s));
+        QVERIFY(!isChecked(u"Off"_s));
+        QVERIFY(isChecked(u"Improve compressed music (DSEE)"_s));
+        QCOMPARE(chosen()[1], u"Manual"_s);
+        QVERIFY(shows(u"+10"_s));
+        QTRY_VERIFY(!m_module->needsSave());
+
+        press(slider(1), Qt::Key_Down);
+        QTRY_COMPARE(slider(1)->property("value").toInt(), 9);
+        QTRY_VERIFY(m_module->needsSave());
+        m_module->load();
+        QTRY_COMPARE(slider(1)->property("value").toInt(), 10);
+        QTRY_VERIFY(!m_module->needsSave());
+        QCOMPARE(commands(), QStringList{u"status --json"_s});
+    }
+
+    void changingItBackIsNoChange()
+    {
+        openWith(m_status);
+        press(u"Improve compressed music (DSEE)"_s);
+        press(slider(1), Qt::Key_Down);
+        QTRY_VERIFY(m_module->needsSave());
+        press(u"Improve compressed music (DSEE)"_s);
+        press(slider(1), Qt::Key_Up);
+        QTRY_VERIFY(!m_module->needsSave());
+    }
+
+    void someSettingsDependOnOthers()
+    {
+        openWith(m_status);
+        // The level only in ambient sound mode.
+        QVERIFY(!isEnabled(u"Let voices through more"_s));
+        QVERIFY(!slider(0)->isEnabled());
+        press(u"Ambient sound"_s);
+        press(u"Let voices through more"_s);
+        press(slider(0), Qt::Key_Left);
+        QTRY_VERIFY(shows(u"19"_s));
+        press(u"Off"_s);
+        QTRY_VERIFY(shows(u"20"_s));
+        QVERIFY(!isChecked(u"Let voices through more"_s));
+        QVERIFY(!isEnabled(u"Let voices through more"_s));
+        press(u"Noise cancelling"_s);
+        QTRY_VERIFY(!m_module->needsSave());
+
+        // The levels only of the preset in use.
+        press(slider(1), Qt::Key_Down);
+        QTRY_VERIFY(m_module->needsSave());
+        press(list(1), Qt::Key_Down);
+        QTRY_COMPARE(chosen()[1], u"Custom 1"_s);
+        QTRY_VERIFY(!slider(1)->isEnabled());
+        QVERIFY(shows(u"–"_s));
+        QVERIFY(shows(u"The headphones only tell the levels of the preset in use. Apply to see and change those of Custom 1."_s));
+        picture(u"preset"_s);
+        press(list(1), Qt::Key_Up);
+        QTRY_VERIFY(!m_module->needsSave());
+        QVERIFY(slider(1)->isEnabled());
+        press(list(1), Qt::Key_Up);
+        QTRY_VERIFY(shows(u"The levels of this preset are fixed. Those of Manual and Custom can be changed."_s));
+        press(list(1), Qt::Key_Down);
+
+        // The voice assistant only with the touch panel.
+        press(u"Touch controls on the ear cup"_s);
+        QTRY_VERIFY(!list(4)->isEnabled());
+    }
+
+    void warnsBeforeApplying()
+    {
+        const QString multipoint = u"The headphones drop all their Bluetooth connections"_s;
+        const QString priority = u"interrupts the sound and changes the codec"_s;
+        const QString panel = u"also sets the voice assistant to none"_s;
+        openWith(m_status);
+        press(u"Improve compressed music (DSEE)"_s);
+        QTRY_VERIFY(m_module->needsSave());
+        QVERIFY(!mentions(multipoint) && !mentions(priority) && !mentions(panel));
+        press(u"Stay connected to two devices at once"_s);
+        QTRY_VERIFY(mentions(multipoint));
+        press(u"Stable connection"_s);
+        QTRY_VERIFY(mentions(priority));
+        press(u"Touch controls on the ear cup"_s);
+        QTRY_VERIFY(mentions(panel));
+        QVERIFY(mentions(multipoint) && mentions(priority));
+        picture(u"warnings"_s);
+        QCOMPARE(commands(), QStringList{u"status --json"_s});
+        m_module->load();
+        QTRY_VERIFY(!mentions(multipoint) && !mentions(priority) && !mentions(panel));
+    }
+
+    void whatFailedStaysChanged()
+    {
+        openWith(m_status);
+        press(u"Improve compressed music (DSEE)"_s);
+        press(u"Spoken messages"_s);
+        press(u"Stable connection"_s);
+        press(u"Stay connected to two devices at once"_s);
+        answerApply(report({u"voice_guidance"_s}, {{u"dsee"_s, u"not_kept"_s}, {u"connection_priority"_s, u"unsure"_s}},
+                           {u"multipoint"_s}, with(u"voice_guidance"_s, false, with(u"connection_priority"_s, u"stable connection"_s))),
+                    1);
+        QTRY_VERIFY(m_module->needsSave());
+        m_module->save();
+        QTRY_VERIFY(mentions(u"DSEE: the headphones didn’t keep the change."_s));
+        QVERIFY(mentions(u"Not tried, because the connection was lost: Two devices at once."_s));
+        QVERIFY(mentions(u"The other changes were made."_s));
+        QTRY_VERIFY(m_module->needsSave());
+        QVERIFY(!isChecked(u"Improve compressed music (DSEE)"_s));
+        QVERIFY(!isChecked(u"Stay connected to two devices at once"_s));
+        QVERIFY(!isChecked(u"Spoken messages"_s));
+        picture(u"failed"_s);
+
+        // Only those are sent again. The one that wasn't sure is that way now.
+        answerApply(report({u"dsee"_s, u"multipoint"_s}, {}, {}, m_status));
+        m_module->save();
+        QTRY_COMPARE(commands().size(), 3);
+        QTRY_VERIFY(!shows(u"Applying…"_s));
+        QCOMPARE(input(), (QJsonObject{{u"dsee"_s, false}, {u"multipoint"_s, false}}));
+        QTRY_VERIFY(!mentions(u"didn’t keep"_s));
+        QVERIFY(!m_module->needsSave());
+    }
+
+    /// `earcup apply` can fail as a whole, and then nothing was changed.
+    void readsAgainAfterAnError()
+    {
+        openWith(m_status);
+        press(u"Improve compressed music (DSEE)"_s);
+        QTRY_VERIFY(m_module->needsSave());
+        answerApply(QJsonDocument(QJsonObject{{u"error"_s, QJsonObject{{u"kind"_s, u"invalid"_s}, {u"message"_s, u"nothing changed: a <reason>"_s}}}}).toJson(), 2);
+        m_module->save();
+        QTRY_VERIFY(mentions(u"Nothing was changed. a &lt;reason>"_s));
+        QTRY_COMPARE(commands().size(), 3);
+        QCOMPARE(commands()[2], u"status --json"_s);
+        QTRY_VERIFY(m_module->needsSave());
+        QVERIFY(!isChecked(u"Improve compressed music (DSEE)"_s));
+    }
+
+    /// The headphones may be gone for a while. What was picked is still there when they come back.
+    void keepsTheChangesUntilTheHeadphonesAreBack()
+    {
+        openWith(m_status);
+        press(u"Improve compressed music (DSEE)"_s);
+        press(u"Spoken messages"_s);
+        QTRY_VERIFY(m_module->needsSave());
+        QJsonObject lost = QJsonDocument::fromJson(report({u"voice_guidance"_s}, {}, {u"dsee"_s}, {})).object();
+        lost["status"_L1] = QJsonValue::Null;
+        answerApply(QJsonDocument(lost).toJson(), 1);
+        answer({{u"error"_s, QJsonObject{{u"kind"_s, u"not_connected"_s}, {u"message"_s, u"gone"_s}}}}, 2);
+        m_module->save();
+        QTRY_VERIFY(shows(u"No headphones connected"_s));
+        QVERIFY(mentions(u"Not tried, because the connection was lost: DSEE."_s));
+        QTRY_VERIFY(!m_module->needsSave());
+
+        answer(with(u"voice_guidance"_s, false));
+        refresh();
+        QTRY_VERIFY(shows(u"WH-1000XM5"_s));
+        QTRY_VERIFY(m_module->needsSave());
+        QVERIFY(!isChecked(u"Improve compressed music (DSEE)"_s));
+        QVERIFY(!mentions(u"Not tried"_s));
+
+        // Others have nothing to do with it.
+        QJsonObject other = m_status;
+        other["device"_L1] = u"AA:BB:CC:DD:EE:01"_s;
+        answer(other);
+        refresh();
+        QTRY_VERIFY(isChecked(u"Improve compressed music (DSEE)"_s));
+        QTRY_VERIFY(!m_module->needsSave());
+    }
+
+    void readsAgainAfterAnAnswerThatMakesNoSense()
+    {
+        openWith(m_status);
+        press(u"Improve compressed music (DSEE)"_s);
+        press(u"Spoken messages"_s);
+        QTRY_VERIFY(m_module->needsSave());
+        answerApply("panic", 101);
+        answer(with(u"dsee"_s, false));
+        m_module->save();
+        QTRY_VERIFY(mentions(u"Some changes may have been made."_s));
+        QTRY_VERIFY(m_module->needsSave());
+        answerApply(report({u"voice_guidance"_s}, {}, {}, m_status));
+        m_module->save();
+        QTRY_COMPARE(commands().size(), 4);
+        QTRY_COMPARE(input(), (QJsonObject{{u"voice_guidance"_s, false}}));
+    }
+
+    /// Making a new list chooses its first entry, which isn't always the right one.
+    void listsShowTheNewValue()
+    {
+        const QJsonObject none = with(u"voice_assistant"_s, u"none"_s);
+        openWith(with(u"auto_power_off"_s, u"after 1 hour"_s, none));
+        QCOMPARE(chosen().mid(4), (QStringList{u"None"_s, u"after 1 hour"_s}));
+        press(list(4), Qt::Key_Down);
+        press(list(5), Qt::Key_Down, 2);
+        QTRY_COMPARE(chosen().mid(4), (QStringList{u"The phone’s own"_s, u"Never"_s}));
+        answerApply(report({u"voice_assistant"_s, u"auto_power_off"_s}, {}, {}, with(u"auto_power_off"_s, u"never"_s)));
+        QTRY_VERIFY(m_module->needsSave());
+        m_module->save();
+        QTRY_COMPARE(commands().size(), 2);
+        QTRY_VERIFY(!shows(u"Applying…"_s));
+        QCOMPARE(chosen().mid(4), (QStringList{u"The phone’s own"_s, u"Never"_s}));
+        QVERIFY(!m_module->needsSave());
+        press(list(5), Qt::Key_Up);
+        QTRY_COMPARE(chosen()[5], u"When taken off"_s);
+    }
+
+    /// OK applies and closes in the same moment, and `earcup` still has to finish.
+    void finishesWhenThePageIsClosed_data()
+    {
+        QTest::addColumn<bool>("isLater");
+        QTest::newRow("at once, as OK does") << false;
+        QTest::newRow("halfway") << true;
+    }
+
+    void finishesWhenThePageIsClosed()
+    {
+        QFETCH(bool, isLater);
+        openWith(m_status);
+        press(u"Improve compressed music (DSEE)"_s);
+        QTRY_VERIFY(m_module->needsSave());
+        answerApply(report({u"dsee"_s}, {}, {}, m_status), 0, 1);
+        QElapsedTimer timer;
+        timer.start();
+        m_module->save();
+        if (isLater) {
+            QTRY_VERIFY(shows(u"Applying…"_s));
+        }
+        m_window.reset();
+        QVERIFY(timer.elapsed() < 900);
+        QVERIFY(!QFile::exists(m_folder.filePath(u"finished"_s)));
+        QTRY_VERIFY(QFile::exists(m_folder.filePath(u"finished"_s)));
+        QCOMPARE(input(), (QJsonObject{{u"dsee"_s, false}}));
+    }
+
+    void explainsThatEarcupWasRemoved()
+    {
+        openWith(m_status);
+        press(u"Improve compressed music (DSEE)"_s);
+        QTRY_VERIFY(m_module->needsSave());
+        qputenv("PATH", "/nonexistent");
+        m_module->save();
+        QTRY_VERIFY(shows(u"The earcup program isn’t installed"_s));
+        QTRY_VERIFY(!m_module->needsSave());
+    }
+
 private:
-    /// Makes an `earcup` that prints this.
+    /// Makes an `earcup` that prints this, for `status`.
     void answer(const QByteArray &output, int code = 0, int seconds = 0)
     {
-        write(u"answer"_s, output);
+        prepare(u"status"_s, output, code, seconds);
+    }
+
+    /// The same for `apply`, which also keeps its input, and leaves a file when it's done.
+    void answerApply(const QByteArray &output, int code = 0, int seconds = 0)
+    {
+        prepare(u"apply"_s, output, code, seconds);
+    }
+
+    void prepare(const QString &command, const QByteArray &output, int code, int seconds)
+    {
+        write(u"answer-"_s + command, output);
         const QString folder = m_folder.path();
-        const QString script = u"#!/bin/sh\necho \"$*\" > '%1/arguments'\n"
-                               "[ %2 = 0 ] || exec sleep %2\ncat '%1/answer'\nexit %3\n"_s;
-        write(u"earcup"_s, script.arg(folder).arg(seconds).arg(code).toUtf8());
+        write(u"run-"_s + command, u"%1 %2"_s.arg(seconds).arg(code).toUtf8());
+        const QString script = u"#!/bin/sh\n"
+                               "echo \"$*\" >> '%1/arguments'\n"
+                               "read -r seconds code < '%1/run-'\"$1\"\n"
+                               "if [ \"$1\" = status ]; then\n"
+                               "  [ \"$seconds\" = 0 ] || exec sleep \"$seconds\"\n"
+                               "else\n"
+                               "  cat > '%1/input'\n"
+                               "  sleep \"$seconds\"\n"
+                               "  touch '%1/finished'\n"
+                               "fi\n"
+                               "cat '%1/answer-'\"$1\"\n"
+                               "exit \"$code\"\n"_s;
+        write(u"earcup"_s, script.arg(folder).toUtf8());
         QFile::setPermissions(m_folder.filePath(u"earcup"_s), QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+    }
+
+    /// What `earcup apply --json` prints. `failed` has the kinds of the errors.
+    static QByteArray report(const QStringList &applied, const QMap<QString, QString> &failed, const QStringList &left, const QJsonObject &status)
+    {
+        QJsonArray applies, fails, leaves;
+        for (const QString &setting : applied) {
+            applies << QJsonObject{{u"setting"_s, setting}};
+        }
+        for (auto it = failed.begin(); it != failed.end(); ++it) {
+            fails << QJsonObject{{u"setting"_s, it.key()}, {u"error"_s, QJsonObject{{u"kind"_s, it.value()}, {u"message"_s, u"a reason"_s}}}};
+        }
+        for (const QString &setting : left) {
+            leaves << QJsonObject{{u"setting"_s, setting}};
+        }
+        return QJsonDocument(QJsonObject{{u"backup"_s, QJsonValue::Null},
+                                         {u"applied"_s, applies},
+                                         {u"failed"_s, fails},
+                                         {u"not_tried"_s, leaves},
+                                         {u"status"_s, status}})
+            .toJson();
+    }
+
+    /// The usual status with one setting changed.
+    QJsonObject with(const QString &setting, const QJsonValue &value, QJsonObject status = {}) const
+    {
+        if (status.isEmpty()) {
+            status = m_status;
+        }
+        QJsonObject settings = status["settings"_L1].toObject();
+        settings[setting] = value;
+        status["settings"_L1] = settings;
+        return status;
     }
 
     void answer(const QJsonObject &output, int code = 0)
@@ -189,10 +578,35 @@ private:
         file.write(content);
     }
 
-    QString arguments()
+    QByteArray content(const QString &name) const
     {
-        QFile file(m_folder.filePath(u"arguments"_s));
-        return file.open(QIODevice::ReadOnly) ? QString::fromUtf8(file.readAll()).trimmed() : QString();
+        QFile file(m_folder.filePath(name));
+        return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+    }
+
+    /// The arguments of every `earcup` that was started.
+    QStringList commands() const
+    {
+        return QString::fromUtf8(content(u"arguments"_s)).split(u'\n', Qt::SkipEmptyParts);
+    }
+
+    QString arguments() const
+    {
+        return commands().value(commands().size() - 1);
+    }
+
+    /// What the last `earcup apply` was given.
+    QJsonObject input() const
+    {
+        return QJsonDocument::fromJson(content(u"input"_s)).object();
+    }
+
+    void openWith(const QJsonObject &status)
+    {
+        answer(status);
+        open();
+        QTRY_VERIFY(shows(u"WH-1000XM5"_s));
+        QTRY_VERIFY(!shows(u"Reading…"_s));
     }
 
     void open()
@@ -258,6 +672,84 @@ private:
             }
         }
         return texts;
+    }
+
+    bool isEnabled(const QString &text) const
+    {
+        const QQuickItem *item = find(text);
+        return item && item->isEnabled();
+    }
+
+    /// Whether a text that may have more in it is on the page.
+    bool mentions(const QString &part) const
+    {
+        const auto all = items();
+        return std::ranges::any_of(all, [&part](QQuickItem *item) {
+            return item->property("text").toString().contains(part);
+        });
+    }
+
+    QQuickItem *nth(const char *type, int index) const
+    {
+        const auto all = items();
+        for (QQuickItem *item : all) {
+            if (item->inherits(type) && index-- == 0) {
+                return item;
+            }
+        }
+        return nullptr;
+    }
+
+    /// 0 is the ambient sound level, 1 Clear Bass, and then the bands.
+    QQuickItem *slider(int index) const
+    {
+        return nth("QQuickSlider", index);
+    }
+
+    /// Those of `chosen`.
+    QQuickItem *list(int index) const
+    {
+        return nth("QQuickComboBox", index);
+    }
+
+    /// Scrolls to it.
+    void reveal(QQuickItem *item) const
+    {
+        for (QQuickItem *parent = item->parentItem(); parent; parent = parent->parentItem()) {
+            if (parent->inherits("QQuickFlickable")) {
+                const qreal y = item->mapToItem(parent->property("contentItem").value<QQuickItem *>(), QPointF()).y();
+                const qreal most = parent->property("contentHeight").toReal() - parent->height();
+                parent->setProperty("contentY", std::clamp(y - 100, 0.0, std::max(most, 0.0)));
+            }
+        }
+    }
+
+    /// Clicks on a box or button with this text, as with a mouse.
+    void press(const QString &text) const
+    {
+        QQuickItem *const item = find(text);
+        QVERIFY2(item && item->isEnabled(), qPrintable(text));
+        reveal(item);
+        const QPoint middle = item->mapToScene(QPointF(item->height() / 2, item->height() / 2)).toPoint();
+        QTest::mouseClick(m_module->widget()->findChild<QQuickWidget *>(), Qt::LeftButton, {}, middle);
+    }
+
+    void press(QQuickItem *item, Qt::Key key, int times = 1) const
+    {
+        QVERIFY(item && item->isEnabled());
+        item->forceActiveFocus();
+        for (int i = 0; i < times; ++i) {
+            QTest::keyClick(m_module->widget()->findChild<QQuickWidget *>(), key);
+        }
+    }
+
+    /// The button is in the title bar of the window.
+    void refresh() const
+    {
+        const auto page = m_module->widget()->findChild<QQuickWidget *>()->rootObject()->property("pageStack").value<QObject *>();
+        const QQmlListReference actions(page->property("currentItem").value<QObject *>(), "actions");
+        QVERIFY(actions.count() > 0 && actions.at(0)->property("enabled").toBool());
+        QVERIFY(QMetaObject::invokeMethod(actions.at(0), "trigger"));
     }
 
     void picture(const QString &name)
