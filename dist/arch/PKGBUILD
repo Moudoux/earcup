@@ -7,7 +7,7 @@
 pkgname=earcup
 pkgver=0.1.0
 pkgrel=1
-pkgdesc="Read and back up the settings of Sony WH-1000XM headphones"
+pkgdesc="Read, back up and change the settings of Sony WH-1000XM headphones"
 arch=(x86_64)
 url="https://github.com/Moudoux/earcup"
 license=(MIT)

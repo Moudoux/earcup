@@ -10,7 +10,7 @@ update it when a decision changes.
 - `just test`: unit tests, and `tests/headset.rs`, a fake headset with the replies recorded in `tests/data/`.
 - `just run status`, `just run --trace`: against the headset that is connected. Reading is harmless.
 - `just kde-test`: builds the page for System Settings (`kde/`) and tests it with a fake `earcup`. `just kde-run` opens it.
-- `just arch-build`: the Arch package.
+- `just arch-build`, `just kde-arch-build`: the Arch packages of the command and of the page.
 
 ## Invariants (never break these)
 
@@ -33,6 +33,6 @@ update it when a decision changes.
 - Gadgetbridge is AGPL: read it, don't copy it. Code or tables from MIT projects go in `THIRD-PARTY.md`.
 - Recordings in `tests/data/` are public: no serial numbers, addresses, device names or track titles.
 - Few dependencies; ask before adding one. No crate versions younger than 7 days.
-- The version is in `Cargo.toml` and `dist/arch/PKGBUILD`; CI checks that they agree.
+- The version is in `Cargo.toml`, both `PKGBUILD`s in `dist/` and `kde/CMakeLists.txt`; CI checks that they agree.
 - Never use sudo. Installing on the user's machines goes through `~/Documents/Code/system-config`.
 - Commit or push only when asked. British spelling, plain English.

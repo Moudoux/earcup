@@ -21,12 +21,19 @@ jobs:
       - name: Toolchain
         run: rustup toolchain install
 
-      - name: Cargo.toml and the PKGBUILD agree on the version
+      - name: Cargo.toml, the PKGBUILDs and the page agree on the version
         run: |
           cargo_ver=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
-          pkgver=$(sed -n 's/^pkgver=//p' dist/arch/PKGBUILD)
-          if [ "$pkgver" != "$cargo_ver" ]; then
-            echo "Cargo.toml has $cargo_ver but the PKGBUILD has $pkgver" >&2
+          kde_ver=$(sed -n 's/^project(kcm_earcup VERSION \([^ ]*\) .*/\1/p' kde/CMakeLists.txt)
+          for file in dist/*/PKGBUILD; do
+            pkgver=$(sed -n 's/^pkgver=//p' "$file")
+            if [ "$pkgver" != "$cargo_ver" ]; then
+              echo "Cargo.toml has $cargo_ver but $file has $pkgver" >&2
+              exit 1
+            fi
+          done
+          if [ "$kde_ver" != "$cargo_ver" ]; then
+            echo "Cargo.toml has $cargo_ver but kde/CMakeLists.txt has $kde_ver" >&2
             exit 1
           fi
 

@@ -1,0 +1,34 @@
+# Local package for the page in KDE's System Settings. Build from this directory with `makepkg -f`,
+# after installing the one in dist/arch, which has the `earcup` command that the page runs.
+#
+# It's a package of its own so that the command needs no Qt.
+
+pkgname=earcup-kcm
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Settings of Sony WH-1000XM headphones in KDE's System Settings"
+arch=(x86_64)
+url="https://github.com/Moudoux/earcup"
+license=(MIT)
+depends=("earcup>=$pkgver" glibc kcmutils kcoreaddons ki18n kirigami libstdc++ qqc2-desktop-style qt6-base
+  qt6-declarative systemsettings)
+makedepends=(cmake extra-cmake-modules ninja)
+options=(!debug)
+
+_root="$startdir/../.."
+
+build() {
+  cmake -S "$_root/kde" -B "$srcdir/build" -G Ninja \
+    -DCMAKE_BUILD_TYPE=None \
+    -DCMAKE_INSTALL_PREFIX=/usr
+  cmake --build "$srcdir/build"
+}
+
+check() {
+  ctest --test-dir "$srcdir/build" --output-on-failure
+}
+
+package() {
+  DESTDIR="$pkgdir" cmake --install "$srcdir/build"
+  install -Dm644 -t "$pkgdir/usr/share/licenses/earcup-kcm/" "$_root/LICENSE"
+}

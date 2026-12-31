@@ -1,5 +1,5 @@
 /target
 /scratch
-/dist/arch/src
-/dist/arch/pkg
-/dist/arch/*.pkg.tar.*
+/dist/*/src
+/dist/*/pkg
+/dist/*/*.pkg.tar.*

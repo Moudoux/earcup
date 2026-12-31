@@ -47,3 +47,7 @@ kde-test: kde-build
 # Open the page from the build folder, against the connected headset
 kde-run: build kde-build
     PATH="$PWD/{{ release }}:$PATH" kcmshell6 "$PWD/{{ kde }}/bin/plasma/kcms/systemsettings/kcm_earcup.so"
+
+# Build the page's Arch package (dist/arch-kde/PKGBUILD) without installing it. Doesn't need `earcup` installed.
+kde-arch-build:
+    cd dist/arch-kde && makepkg -fd

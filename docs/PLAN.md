@@ -294,7 +294,7 @@ backup. It has no messages of its own, only those above.
    assistant, voice guidance, connection priority, auto power off and multipoint.
 3. **Restore** from a backup, as in section 4. Done on the XM5.
 4. **KDE:** a page in System Settings, as in section 7. It reads, applies changes, backs up and
-   restores, all tried on the XM5. Packaging is next.
+   restores, all tried on the XM5, and has an Arch package.
 
 ## 6. Open questions
 
@@ -465,11 +465,11 @@ from the page, and failures, were only tested with the fake one.
 - `earcup` removes a backup that it couldn't finish, on a full disk for instance. Before, it stayed, and every later `set`,
   `apply` and `restore` failed on it. Tried with a limit on the file size.
 
-**Packaging.** A second Arch package that depends on `earcup`, so that the command stays one static binary without Qt.
-system-config's `github` template installs a package from a commit and a folder of the repo, so a folder of its own is
-simplest. CI runs on Ubuntu 24.04, which has no Plasma 6, so the page is built and tested in an Arch container (tried in
-Docker, not on GitHub yet). earcup isn't in system-config yet either.
+**Packaging** (built 2026-12-31). A second Arch package, `earcup-kcm` in `dist/arch-kde`, that depends on `earcup`, so that
+the command stays one static binary without Qt. It runs the page's tests while building. For now both are installed from the
+repo with `makepkg -si`, not through system-config (decided 2026-12-31). CI runs on Ubuntu 24.04, which has no Plasma 6, so
+the page is built and tested in an Arch container (tried in Docker, not on GitHub yet).
 
 **Steps:** the changes to earcup, with the fake headset (done); a mock-up (done, approved 2026-12-30); a page that only reads (done); applying
-(done); backup and restore (done); packaging.
+(done); backup and restore (done); packaging (done).
 Later, perhaps, a switch for noise control in the system tray, with the same commands.
